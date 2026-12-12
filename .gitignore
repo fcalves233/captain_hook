@@ -1,0 +1,7 @@
+/bin/
+*.exe
+*.test
+*.out
+.env
+coverage.*
+CLAUDE.local.md

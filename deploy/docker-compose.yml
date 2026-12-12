@@ -1,0 +1,75 @@
+name: captainhook
+
+x-env: &env
+  CAPTAINHOOK_DATABASE_URL: postgres://captainhook:captainhook@postgres:5432/captainhook?sslmode=disable
+  # DEV ONLY — never use this key outside local compose
+  CAPTAINHOOK_KEYS: "1:AZPYzaRcEVNOpDHG8PiAm/lNjzKsipObAX/SQHWR4z0="
+  CAPTAINHOOK_ACTIVE_KEY: "1"
+  CAPTAINHOOK_ALLOW_HTTP: "true"
+
+x-app: &app
+  image: captainhook:dev
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  environment: *env
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: captainhook
+      POSTGRES_PASSWORD: captainhook
+      POSTGRES_DB: captainhook
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "captainhook", "-d", "captainhook"]
+      interval: 2s
+      retries: 30
+
+  migrate:
+    <<: *app
+    entrypoint: ["/app/hookctl"]
+    command: ["migrate", "up"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    entrypoint: ["/app/api"]
+    ports:
+      - "8080:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    entrypoint: ["/app/worker"]
+    deploy:
+      replicas: 2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  receiver:
+    <<: *app
+    entrypoint: ["/app/receiver"]
+    ports:
+      - "9000:9000"
+
+  hookctl:
+    <<: *app
+    entrypoint: ["/app/hookctl"]
+    profiles: ["tools"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

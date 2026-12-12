@@ -418,7 +418,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, header string) (Princi
 func (a *Authenticator) Require(scope string, next http.Handler) http.Handler
 func PrincipalFrom(ctx context.Context) (Principal, bool)
 ```
-- Header must be `Bearer <key>` (case-sensitive scheme, single space). Any problem (missing, malformed, unknown prefix, hash mismatch, revoked) → `ErrUnauthorized` → **401 `unauthorized`, message `invalid API key`**. When the prefix is unknown, still compare against a fixed dummy hash, so a missing prefix takes as long as a wrong secret.
+- Header must be `Bearer <key>` (case-insensitive scheme per RFC 9110, single space). Any problem (missing, malformed, unknown prefix, hash mismatch, revoked) → `ErrUnauthorized` → **401 `unauthorized`, message `invalid API key`**. When the prefix is unknown, still compare against a fixed dummy hash, so a missing prefix takes as long as a wrong secret.
 - Hash compare: `subtle.ConstantTimeCompare`.
 - Authenticated but missing the scope → **403 `forbidden`**, message `API key lacks scope <scope>`.
 - `last_used_at` is updated after successful auth in a goroutine with `context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)`. Errors are logged.
@@ -856,4 +856,37 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 
 *The implementing agent appends one line per decision taken during the build that this plan didn't specify, and per conflict found between this plan and SPEC.md: `Step N: <what> — <why>`.*
 
-- (empty)
+- Step 1: wrote the scaffolding files with the editor rather than shell heredocs — a harness safety check rejected the multi-heredoc shell command; no content change.
+- Step 2: `ACTIVE_KEY` defaults to the highest version listed in `KEYS` — "same as `KEYS`" is ambiguous with several keys; the highest is the newest key and equals the only one when there is one.
+- Step 2: `LOG_LEVEL` is matched case-insensitively and every value is whitespace-trimmed — harmless leniency, errors still name the variable.
+- Step 6: `store.InsertTenant` (and `ErrTenantNotFound`) landed in Step 6 rather than Step 7 — the auth integration tests need tenants.
+- Step 6: `CreateKey` rejects scopes outside `KnownScopes` itself, so every caller (hookctl, tests) gets the same check.
+- Step 6: `Authenticator` has an optional `Log` field (nil = `slog.Default()`), and a store failure during auth (not a bad key) gives 500 `internal`.
+- Step 6: scopes live in `auth/keys.go` rather than a separate `scopes.go` — it is a few lines.
+- Step 7: `InsertEndpoint` also writes `description` (the plan's SQL omitted it although `hookctl endpoint create --description` sets it); no schema change.
+- Step 7: `hookctl` treats missing required flags, unknown flags, stray arguments and a malformed `--tenant` UUID as usage errors (exit 2); semantic failures (bad URL, unknown scope, unknown tenant, missing `KEYS`) exit 1.
+- Step 7: the `seed` `curl=` line posts `{"type":"invoice.paid","data":{"amount":42}}` with `Idempotency-Key: demo-1`, matching the §7 acceptance.
+- Step 8: envelope building lives in `validate.go` (`parse`) rather than a separate `envelope.go`; ingest reuses `endpoints.EventTypeRE` so the type rule has one definition.
+- Step 8: `-fuzz` needs `CAPTAINHOOK_SKIP_INTEGRATION=1` because fuzz workers re-run `TestMain` (and so `pgtest.Run`); normal `go test` runs the seeds with integration on. Noted in CLAUDE.md.
+- Step 8: `GET /v1/events/{id}` store queries (`store.GetEvent`) were written with the other event SQL in this step.
+- Step 9: `GET /v1/events/{id}` splices `payload_raw` into the response by hand — `encoding/json` compacts a `json.RawMessage`, which would break the "exact envelope as sent on the wire" contract (whitespace inside `data`).
+- Step 9: the catch-all route also answers wrong-method requests on known paths with 404 `not_found` (ServeMux matches `/` first); there is no 405 in M1.
+- Step 9: an envelope over 256 KB in a body under 300 KiB is also 413 `payload_too_large` (from `ingest.ErrPayloadTooLarge`).
+- Step 10: `LoadJobs` runs on `context.WithoutCancel(ctx)` with `RecordTimeout` — once `Claim` has leased rows, a shutdown signal between the two calls must not strand them (no sweeper until M2).
+- Step 10: `ParseRetryAfter` caps huge integer values at `maxDelay` (4h) to avoid `time.Duration` overflow; `nextDelay` caps there anyway.
+- Step 10: transport error text written to the DB is also made valid UTF-8 (`strings.ToValidUTF8`), as with snippets — Postgres `TEXT` rejects invalid UTF-8 as well as NULs.
+- Step 10: `delivery_logs.error_message` is set for transport errors (and body-read errors after a status); HTTP status failures leave it NULL, since the status column already says it. A decrypt failure logs the fixed `internal: cannot decrypt signing secret` text, also on the dead-letter path (no `retries exhausted:` prefix, as the plan gives the string exactly).
+- Step 10: the worker logs each recorded result at info (`attempt recorded`), `lease_lost` at warn, and record errors at error.
+- Step 11: the receiver answers a body over 1 MiB with 413 and logs with the `webhook received` message plus the plan's fields; errors use the shared `httpx` JSON shape.
+- Step 12: the e2e test records requests with its own small handler instead of `cmd/receiver`'s `newHandler`, which lives in `package main` and cannot be imported; it checks the same headers and body.
+- Step 12: `make test` on Windows (`OS=Windows_NT`) pins `DOCKER_HOST=npipe:////./pipe/docker_engine` unless it is set — with 13 test packages, testcontainers' host auto-detection intermittently failed ("rootless Docker is not supported on Windows"); with the pin, 3 of 3 full runs passed. CI and `make test-docker` are unaffected.
+- Step 13: compose uses an `x-app` anchor (shared image `captainhook:dev`, build, env) besides `x-env`, and mounts the Postgres volume at `/var/lib/postgresql`, the data path of the PG 18 image.
+- Step 13: `docker compose run hookctl` depends on `migrate` with `service_completed_successfully`, like api and worker, so `make seed` never races the schema.
+- Step 14: the CI run for the Step 10 push failed in `pgtest.Run` (container create hit its 3-minute startup deadline while ~11 packages pulled and started `postgres:18` at once); the PR run of the same commit and every later run passed. Fixes: CI pulls `postgres:18` before `go test`, and the startup ceiling is now 10 minutes. No test was changed.
+- Step 14: `hookctl migrate status` prints one line per migration as `version=<n> state=<state>` — two key=value pairs per line, since several migrations would repeat the keys.
+- PR review: redirect `last_error` text (which includes the endpoint's `Location` header) and the `retries exhausted:` text go through the same cleanup as transport errors (valid UTF-8, no NULs, 1024-byte cap). Invalid UTF-8 in `Location` made the record transaction fail and left the attempt `in_flight`.
+- PR review: `config.Worker.Validate` counts `max(MAX_QUEUE_WAIT, RECORD_TIMEOUT)` for the phase before the request, because `LoadJobs` runs under `RecordTimeout` after `Claim`. This is stricter than SPEC §5.4 and the defaults still pass (5+10+5 < 30).
+- PR review: `POST /v1/events` answers a body read failure other than too-large (client timeout, reset) with 400 `invalid_request` instead of 500; the demo receiver does the same instead of 413.
+- PR review: when a handler panics after the response has started, the recoverer aborts the connection (`http.ErrAbortHandler`) instead of appending a 500 body.
+- PR review: `go.mod` keeps `go 1.26.0`: goose, testcontainers and golang.org/x/sys declare `go 1.26.0`, so `go 1.26` (which sorts below it) fails the build; CLAUDE.md now says `1.26.0`. Tests are exempt from the "SQL lives in `internal/store`" rule (CLAUDE.md).
+- PR review: the `Bearer` scheme is matched case-insensitively (RFC 9110 §11.1), so `bearer <key>` authenticates; this replaces the case-sensitive rule in Step 6. Still exactly one space, and other schemes get 401.
