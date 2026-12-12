@@ -25,5 +25,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # Pull once up front so the test packages don't all pull it concurrently.
+      - run: docker pull postgres:18
       - run: go vet ./...
       - run: go test -race -count=1 ./...

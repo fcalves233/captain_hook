@@ -38,7 +38,7 @@ func Run(m *testing.M) int {
 	if Disabled() {
 		return m.Run()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute) // a ceiling: ~13 packages start containers at once
 	ctr, err := postgres.Run(ctx, "postgres:18",
 		postgres.WithDatabase("ch"), postgres.WithUsername("ch"), postgres.WithPassword("ch"),
 		postgres.BasicWaitStrategies())
