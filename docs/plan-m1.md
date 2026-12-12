@@ -83,16 +83,24 @@ Everything in the Step list (§6).
   ```sh
   export PATH="/c/Program Files (x86)/GnuWin32/bin:$PATH"
   ```
-  Make 3.81 is old. The Makefile must not use `.ONESHELL`, `$(file …)`, `$(let …)`, grouped targets (`&:`) or `!=`. Recipes run in Git's `sh` (verified), so write POSIX sh, one logical command per line or joined with `&&`.
-- **No C compiler**, so `CGO_ENABLED=0` and `go test -race` **can't run locally**. `make test` drops `-race` automatically when cgo is unavailable. **CI is the race gate.**
+  Make 3.81 is old. The Makefile must not use `.ONESHELL`, `$(file …)`, `$(let …)`, grouped targets (`&:`) or `!=`. Recipes run in Git's `sh` (verified), so write POSIX sh, one logical command per line or joined with `&&`. `make -n` (dry run) prints a harmless `process_begin: CreateProcess(NULL, "", ...) failed.` after the commands and still exits 0. That's a quirk of this Make build; real runs don't print it, so ignore it.
+- **No C compiler on the host**, so `CGO_ENABLED=0` and `go test -race` can't run there. `make test` drops `-race` automatically when cgo is unavailable. **`make test-docker` runs the race tests locally** in a `golang:1.26` container (see §3.2). CI stays the final gate.
 - `golangci-lint` isn't installed. The Makefile runs it with `go run …@v2.16.0`; the first run is slow, which is expected.
 - `gh` is authenticated as the repo owner (`origin` = `https://github.com/fcalves233/captain_hook.git`).
 - **Host port 5432 is taken** by a local PostgreSQL. Compose publishes its Postgres on **55432**. API on 8080 and receiver on 9000 are free.
 - No Python. Use Go or sh for any scripting.
 
 ### 3.2 `make test` locally vs CI
-- Local: `go test -count=1 ./...`, with integration tests via testcontainers but without `-race`.
+- Local, host (`make test`): `go test -count=1 ./...`, with integration tests via testcontainers but without `-race`. Fast; use it while iterating.
+- Local, container (`make test-docker`): `go vet ./...` and `go test -race -count=1 ./...` inside `golang:1.26`, which has gcc. This is the same Go minor version as `go.mod` and the same commands as CI. Run it before every push.
 - CI (`ubuntu-latest`): `go test -race -count=1 ./...`.
+
+How `make test-docker` works (verified by prototype 2026-12-12: Go 1.26.12 in `golang:1.26`, PG 18.7 via testcontainers v0.45.0, GNU Make 3.81 from Git Bash):
+- It mounts Docker Desktop's socket (`/var/run/docker.sock`), so testcontainers starts Postgres and Ryuk as **sibling** containers on the host engine. That's Docker-outside-of-Docker, not Docker-in-Docker.
+- testcontainers detects that it's in a container and connects through the bridge gateway (`172.17.0.1:<mapped port>`). No `TESTCONTAINERS_HOST_OVERRIDE` is needed. If a future Docker Desktop breaks this, set `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` and record it in §10.
+- `MSYS_NO_PATHCONV=1` stops Git Bash from rewriting `/var/run/docker.sock` and `/src` into Windows paths. `$(CURDIR)` (a `C:/…` path in Make 3.81) works as the bind-mount source.
+- Named volumes `captainhook-gomod` and `captainhook-gocache` keep the module and build caches between runs, so only the first run downloads and compiles everything. `docker volume rm captainhook-gomod captainhook-gocache` resets them.
+- The repo is bind-mounted, but `go vet` and `go test` default to `-mod=readonly`, so they never change `go.mod` or `go.sum`. Run `go get` and `go mod tidy` on the host only. If `git status` shows changes after `make test-docker`, treat that as a bug.
 
 ### 3.3 Pinned versions (all checked 2026-12-12)
 | What | Version |
@@ -204,7 +212,7 @@ docs/plan-m1.md            # this file
 
 ## 6. Steps
 
-Each step lists its files, contracts, tests and the commit. "Verify" means: `make build && make lint && make test` pass, plus anything listed for that step.
+Each step lists its files, contracts, tests and the commit. "Verify" means: `make build && make lint && make test` pass, then `make test-docker` passes before the step's push, plus anything listed for that step.
 
 ### Step 1 — Scaffolding, Makefile, CI
 **Files:** `go.mod`, `.gitattributes`, `.gitignore`, `.dockerignore`, `.golangci.yml`, `Makefile`, `.github/workflows/ci.yml`, a placeholder `README.md` (one paragraph plus a link to SPEC.md).
@@ -227,14 +235,23 @@ Each step lists its files, contracts, tests and the commit. "Verify" means: `mak
   GOLANGCI_LINT ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
   COMPOSE := docker compose -f deploy/docker-compose.yml
   RACE := $(shell [ "$$(go env CGO_ENABLED)" = "1" ] && echo -race)
+  # Race tests in Linux (see §3.2). MSYS_NO_PATHCONV stops Git Bash rewriting the container paths.
+  GO_IMAGE ?= golang:1.26
+  DOCKER_GO := MSYS_NO_PATHCONV=1 docker run --rm \
+  	-v /var/run/docker.sock:/var/run/docker.sock \
+  	-v "$(CURDIR)":/src -w /src \
+  	-v captainhook-gomod:/go/pkg/mod -v captainhook-gocache:/root/.cache/go-build \
+  	$(GO_IMAGE)
 
-  .PHONY: build test test-unit lint fmt up down logs seed
+  .PHONY: build test test-unit test-docker lint fmt up down logs seed
   build:
   	go build ./...
   test:
   	go test $(RACE) -count=1 ./...
   test-unit:
   	CAPTAINHOOK_SKIP_INTEGRATION=1 go test -count=1 ./...
+  test-docker:
+  	$(DOCKER_GO) sh -c "go vet ./... && go test -race -count=1 ./..."
   lint:
   	$(GOLANGCI_LINT) run ./...
   fmt:
@@ -254,7 +271,7 @@ Each step lists its files, contracts, tests and the commit. "Verify" means: `mak
   - `test`: checkout, setup-go, `go vet ./...`, `go test -race -count=1 ./...`. Docker is preinstalled on the runner, so testcontainers works.
 - Add a trivial `doc.go` in `internal/config` so `./...` matches at least one package.
 
-**Verify:** `make build`, `make lint`, `make test` pass. Push, open the draft PR, and confirm both CI jobs are green.
+**Verify:** `make build`, `make lint`, `make test` and `make test-docker` pass, and `git status` is clean after `make test-docker`. Push, open the draft PR, and confirm both CI jobs are green.
 **Commit:** `M1 step 1: scaffolding, Makefile, CI`
 
 ### Step 2 — `internal/config`
@@ -805,7 +822,7 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 | D12 | Agent git workflow | Branch `m1`, one commit per step, push each, draft PR after Step 1, ready after Step 14, never merge |
 | D13 | Unknown ingest fields | Rejected with 400 `invalid_request` |
 | D14 | Producer timestamp | Truncated to whole seconds in UTC; past and future values accepted |
-| D15 | Race detector | Not available locally (no C compiler); `make test` drops `-race` automatically; CI is the race gate |
+| D15 | Race detector | Not on the host (no C compiler), so `make test` drops `-race` automatically; `make test-docker` runs `go vet` + `go test -race` in `golang:1.26` with the Docker socket mounted, before every push; CI stays the final gate |
 
 ---
 
