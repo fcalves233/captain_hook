@@ -872,3 +872,8 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 9: `GET /v1/events/{id}` splices `payload_raw` into the response by hand — `encoding/json` compacts a `json.RawMessage`, which would break the "exact envelope as sent on the wire" contract (whitespace inside `data`).
 - Step 9: the catch-all route also answers wrong-method requests on known paths with 404 `not_found` (ServeMux matches `/` first); there is no 405 in M1.
 - Step 9: an envelope over 256 KB in a body under 300 KiB is also 413 `payload_too_large` (from `ingest.ErrPayloadTooLarge`).
+- Step 10: `LoadJobs` runs on `context.WithoutCancel(ctx)` with `RecordTimeout` — once `Claim` has leased rows, a shutdown signal between the two calls must not strand them (no sweeper until M2).
+- Step 10: `ParseRetryAfter` caps huge integer values at `maxDelay` (4h) to avoid `time.Duration` overflow; `nextDelay` caps there anyway.
+- Step 10: transport error text written to the DB is also made valid UTF-8 (`strings.ToValidUTF8`), as with snippets — Postgres `TEXT` rejects invalid UTF-8 as well as NULs.
+- Step 10: `delivery_logs.error_message` is set for transport errors (and body-read errors after a status); HTTP status failures leave it NULL, since the status column already says it. A decrypt failure logs the fixed `internal: cannot decrypt signing secret` text, also on the dead-letter path (no `retries exhausted:` prefix, as the plan gives the string exactly).
+- Step 10: the worker logs each recorded result at info (`attempt recorded`), `lease_lost` at warn, and record errors at error.
