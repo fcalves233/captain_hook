@@ -66,15 +66,21 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 
 func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w}
 		defer func() {
 			if v := recover(); v != nil {
 				if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(v)
 				}
 				s.log().ErrorContext(r.Context(), "panic in handler", "err", v, "request_id", w.Header().Get("X-Request-Id"))
+				if rec.status != 0 {
+					// The response has started: a 500 can't be sent any more, so
+					// abort the connection rather than append a second body.
+					panic(http.ErrAbortHandler)
+				}
 				httpx.Error(w, http.StatusInternalServerError, "internal", "internal error")
 			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(rec, r)
 	})
 }

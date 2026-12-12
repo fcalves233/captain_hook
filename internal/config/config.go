@@ -210,12 +210,15 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 // ErrLeaseInvariant is returned when the lease timing invariant does not hold.
 var ErrLeaseInvariant = errors.New("lease timing invariant violated")
 
-// Validate checks the lease timing invariant.
+// Validate checks the lease timing invariant (SPEC §5.4). The phase before the
+// request is bounded by MaxQueueWait, but the worker's LoadJobs call right after
+// Claim is bounded by RecordTimeout, so the larger of the two is counted.
 func (c Worker) Validate() error {
-	sum := c.MaxQueueWait + c.RequestTimeout + c.RecordTimeout
+	pre := max(c.MaxQueueWait, c.RecordTimeout)
+	sum := pre + c.RequestTimeout + c.RecordTimeout
 	if sum >= c.LeaseTTL {
-		return fmt.Errorf("%w: %sMAX_QUEUE_WAIT (%s) + %sREQUEST_TIMEOUT (%s) + %sRECORD_TIMEOUT (%s) = %s must be < %sLEASE_TTL (%s)",
-			ErrLeaseInvariant, prefix, c.MaxQueueWait, prefix, c.RequestTimeout, prefix, c.RecordTimeout, sum, prefix, c.LeaseTTL)
+		return fmt.Errorf("%w: max(%sMAX_QUEUE_WAIT (%s), %sRECORD_TIMEOUT (%s)) + %sREQUEST_TIMEOUT (%s) + %sRECORD_TIMEOUT (%s) = %s must be < %sLEASE_TTL (%s)",
+			ErrLeaseInvariant, prefix, c.MaxQueueWait, prefix, c.RecordTimeout, prefix, c.RequestTimeout, prefix, c.RecordTimeout, sum, prefix, c.LeaseTTL)
 	}
 	return nil
 }

@@ -109,6 +109,15 @@ func TestInvariant(t *testing.T) {
 	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
 		t.Fatalf("violation accepted: %v", err)
 	}
+	// LoadJobs runs under RecordTimeout before the request: 10+10+10 = 30.
+	c = Worker{MaxQueueWait: time.Second, RequestTimeout: 10 * time.Second, RecordTimeout: 10 * time.Second, LeaseTTL: 22 * time.Second}
+	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
+		t.Fatalf("LoadJobs phase not counted: %v", err)
+	}
+	c.LeaseTTL = 31 * time.Second
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
 }
 
 func TestLoadAPI(t *testing.T) {

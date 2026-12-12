@@ -79,7 +79,13 @@ func newHandler(log *slog.Logger) http.Handler {
 func (rc *receiver) receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
-		httpx.Error(w, http.StatusRequestEntityTooLarge, "payload_too_large", "body larger than 1 MiB")
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "payload_too_large", "body larger than 1 MiB")
+			return
+		}
+		rc.log.Warn("cannot read webhook body", "path", r.URL.Path, "err", err)
+		httpx.Error(w, http.StatusBadRequest, "invalid_request", "cannot read request body")
 		return
 	}
 	id := r.Header.Get("webhook-id")

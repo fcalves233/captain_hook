@@ -24,14 +24,14 @@ func classify(res Result, attemptCount, maxAttempts int) (status, lastErr string
 	case c == 408 || c == 425 || c == 429 || (c >= 500 && c <= 599):
 		status, lastErr = StatusRetrying, "HTTP "+strconv.Itoa(c)
 	case c == 302 || c == 303 || c == 307:
-		status, lastErr = StatusRetrying, fmt.Sprintf("HTTP %d: temporary redirect to %s", c, res.Location)
+		status, lastErr = StatusRetrying, dbText(fmt.Sprintf("HTTP %d: temporary redirect to %s", c, res.Location))
 	case c == 301 || c == 308:
-		return StatusDeadLetter, "endpoint URL moved permanently to " + res.Location
+		return StatusDeadLetter, dbText("endpoint URL moved permanently to " + res.Location)
 	default:
 		return StatusDeadLetter, "HTTP " + strconv.Itoa(c)
 	}
 	if attemptCount >= maxAttempts {
-		return StatusDeadLetter, "retries exhausted: " + lastErr
+		return StatusDeadLetter, dbText("retries exhausted: " + lastErr)
 	}
 	return status, lastErr
 }
@@ -46,6 +46,12 @@ func errorText(err error) string {
 	if isTimeout(err) {
 		s = "timeout: " + s
 	}
+	return dbText(s)
+}
+
+// dbText makes endpoint- or error-derived text safe for a TEXT column:
+// valid UTF-8, NULs removed, truncated to 1024 bytes on a UTF-8 boundary.
+func dbText(s string) string {
 	return truncateUTF8(strings.ReplaceAll(strings.ToValidUTF8(s, "�"), "\x00", ""), maxErrorBytes)
 }
 

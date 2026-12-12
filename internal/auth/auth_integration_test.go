@@ -61,6 +61,13 @@ func TestAuthenticate(t *testing.T) {
 	if p.TenantID != f.tenant || p.KeyID != id {
 		t.Fatalf("principal %+v", p)
 	}
+	for _, h := range []string{"bearer " + full, "BEARER " + full, "bEaReR " + full} {
+		if _, err := f.a.Authenticate(ctx, h); err != nil {
+			t.Errorf("%q: scheme must be case-insensitive: %v", h[:7], err)
+			continue
+		}
+		f.waitTouch(t)
+	}
 	for _, s := range []string{"events:write", "endpoints:manage", "attempts:read", "attempts:replay"} {
 		if !p.Has(s) {
 			t.Errorf("default scopes missing %s", s)
@@ -79,7 +86,7 @@ func TestAuthenticate(t *testing.T) {
 		"wrong secret":   "Bearer ch_" + prefix + "_" + other,
 		"unknown prefix": "Bearer ch_ffffffff_" + secret,
 		"no scheme":      full,
-		"lower scheme":   "bearer " + full,
+		"basic scheme":   "Basic " + full,
 		"double space":   "Bearer  " + full,
 		"empty":          "",
 	}

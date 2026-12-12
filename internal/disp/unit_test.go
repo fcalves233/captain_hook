@@ -145,6 +145,18 @@ func TestSanitizeSnippet(t *testing.T) {
 	}
 }
 
+func TestClassifyRedirectLocationSanitized(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		_, l := classify(Result{Status: code, Location: "/a\xff\x00b" + strings.Repeat("é", 1000)}, 1, 15)
+		if !utf8.ValidString(l) || strings.ContainsRune(l, 0) || len(l) > 1024 {
+			t.Errorf("%d: len %d valid %v", code, len(l), utf8.ValidString(l))
+		}
+		if !strings.Contains(l, "/a�b") {
+			t.Errorf("%d: %q", code, l[:40])
+		}
+	}
+}
+
 func TestErrorText(t *testing.T) {
 	long := errors.New(strings.Repeat("é", 600)) // 1200 bytes
 	s := errorText(long)

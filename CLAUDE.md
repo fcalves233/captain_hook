@@ -15,7 +15,7 @@ Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SP
 Run `make test-docker` before every push. CI is the final race gate.
 
 ## Toolchain rules
-- `go.mod` stays at `go 1.26`; if a tool bumps it, run `go mod edit -go=1.26`.
+- `go.mod` stays at `go 1.26.0` (dependencies declare `go 1.26.0`, so plain `go 1.26` breaks the build); if a tool bumps it, run `go mod edit -go=1.26.0`.
 - The Makefile must stay GNU Make 3.81 compatible: no `.ONESHELL`, `$(file …)`, `$(let …)`, `&:` or `!=`.
 - Recipes and scripts are POSIX sh or Go, never Python.
 - Run `go get` and `go mod tidy` on the host, never inside the `test-docker` container.
@@ -27,6 +27,6 @@ Run `make test-docker` before every push. CI is the final race gate.
 
 ## Package rules
 - `internal/disp` must not import `internal/api` or `internal/ingest`; `internal/ingest` must not import `internal/api`.
-- SQL lives in `internal/store`, as `const` strings next to the function that runs them.
+- SQL lives in `internal/store`, as `const` strings next to the function that runs them. Tests are exempt: they may write SQL inline to set up or inspect state.
 
 Machine-specific setup is in `CLAUDE.local.md`, if present.

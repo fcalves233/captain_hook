@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func post(t *testing.T, srv *httptest.Server, path, id string) int {
@@ -64,5 +65,26 @@ func TestReceiverMissingHeader(t *testing.T) {
 	}
 	if s := getStats(t, srv); s != (stats{}) {
 		t.Fatalf("stats %+v", s)
+	}
+}
+
+func TestReceiverBodyErrors(t *testing.T) {
+	h := newHandler(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	for name, tc := range map[string]struct {
+		body io.Reader
+		want int
+	}{
+		"too large":  {strings.NewReader(strings.Repeat("a", maxBody+1)), http.StatusRequestEntityTooLarge},
+		"read error": {iotest.ErrReader(io.ErrUnexpectedEOF), http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/demo", tc.body)
+			req.Header.Set("webhook-id", "msg_1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status %d, want %d", rec.Code, tc.want)
+			}
+		})
 	}
 }

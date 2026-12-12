@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -24,7 +25,14 @@ func (s *Server) postEvent(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil {
-		s.writeError(w, r, err)
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			s.writeError(w, r, err)
+			return
+		}
+		// The client is slow or gone (read timeout, reset, short body): its
+		// fault, not ours, so no 500 and no error log.
+		httpx.Error(w, http.StatusBadRequest, "invalid_request", "cannot read request body")
 		return
 	}
 	res, err := s.Ingest.Ingest(r.Context(), p.TenantID, r.Header.Get("Idempotency-Key"), body)

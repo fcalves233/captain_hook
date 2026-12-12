@@ -418,7 +418,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, header string) (Princi
 func (a *Authenticator) Require(scope string, next http.Handler) http.Handler
 func PrincipalFrom(ctx context.Context) (Principal, bool)
 ```
-- Header must be `Bearer <key>` (case-sensitive scheme, single space). Any problem (missing, malformed, unknown prefix, hash mismatch, revoked) → `ErrUnauthorized` → **401 `unauthorized`, message `invalid API key`**. When the prefix is unknown, still compare against a fixed dummy hash, so a missing prefix takes as long as a wrong secret.
+- Header must be `Bearer <key>` (case-insensitive scheme per RFC 9110, single space). Any problem (missing, malformed, unknown prefix, hash mismatch, revoked) → `ErrUnauthorized` → **401 `unauthorized`, message `invalid API key`**. When the prefix is unknown, still compare against a fixed dummy hash, so a missing prefix takes as long as a wrong secret.
 - Hash compare: `subtle.ConstantTimeCompare`.
 - Authenticated but missing the scope → **403 `forbidden`**, message `API key lacks scope <scope>`.
 - `last_used_at` is updated after successful auth in a goroutine with `context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)`. Errors are logged.
@@ -884,3 +884,9 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 13: `docker compose run hookctl` depends on `migrate` with `service_completed_successfully`, like api and worker, so `make seed` never races the schema.
 - Step 14: the CI run for the Step 10 push failed in `pgtest.Run` (container create hit its 3-minute startup deadline while ~11 packages pulled and started `postgres:18` at once); the PR run of the same commit and every later run passed. Fixes: CI pulls `postgres:18` before `go test`, and the startup ceiling is now 10 minutes. No test was changed.
 - Step 14: `hookctl migrate status` prints one line per migration as `version=<n> state=<state>` — two key=value pairs per line, since several migrations would repeat the keys.
+- PR review: redirect `last_error` text (which includes the endpoint's `Location` header) and the `retries exhausted:` text go through the same cleanup as transport errors (valid UTF-8, no NULs, 1024-byte cap). Invalid UTF-8 in `Location` made the record transaction fail and left the attempt `in_flight`.
+- PR review: `config.Worker.Validate` counts `max(MAX_QUEUE_WAIT, RECORD_TIMEOUT)` for the phase before the request, because `LoadJobs` runs under `RecordTimeout` after `Claim`. This is stricter than SPEC §5.4 and the defaults still pass (5+10+5 < 30).
+- PR review: `POST /v1/events` answers a body read failure other than too-large (client timeout, reset) with 400 `invalid_request` instead of 500; the demo receiver does the same instead of 413.
+- PR review: when a handler panics after the response has started, the recoverer aborts the connection (`http.ErrAbortHandler`) instead of appending a 500 body.
+- PR review: `go.mod` keeps `go 1.26.0`: goose, testcontainers and golang.org/x/sys declare `go 1.26.0`, so `go 1.26` (which sorts below it) fails the build; CLAUDE.md now says `1.26.0`. Tests are exempt from the "SQL lives in `internal/store`" rule (CLAUDE.md).
+- PR review: the `Bearer` scheme is matched case-insensitively (RFC 9110 §11.1), so `bearer <key>` authenticates; this replaces the case-sensitive rule in Step 6. Still exactly one space, and other schemes get 401.

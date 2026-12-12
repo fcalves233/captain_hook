@@ -39,8 +39,9 @@ func (a *Authenticator) log() *slog.Logger {
 
 // Authenticate resolves an Authorization header value to a Principal.
 func (a *Authenticator) Authenticate(ctx context.Context, header string) (Principal, error) {
-	full, ok := strings.CutPrefix(header, "Bearer ")
-	if !ok {
+	// The scheme is case-insensitive (RFC 9110 §11.1); exactly one space follows it.
+	scheme, full, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return Principal{}, ErrUnauthorized
 	}
 	prefix, secret, err := ParseKey(full)
