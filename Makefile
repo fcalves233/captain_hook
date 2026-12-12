@@ -1,0 +1,32 @@
+GOLANGCI_LINT ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+COMPOSE := docker compose -f deploy/docker-compose.yml
+RACE := $(shell [ "$$(go env CGO_ENABLED)" = "1" ] && echo -race)
+# Race tests in Linux (see docs/plan-m1.md §3.2). MSYS_NO_PATHCONV stops Git Bash rewriting the container paths.
+GO_IMAGE ?= golang:1.26
+DOCKER_GO := MSYS_NO_PATHCONV=1 docker run --rm \
+	-v /var/run/docker.sock:/var/run/docker.sock \
+	-v "$(CURDIR)":/src -w /src \
+	-v captainhook-gomod:/go/pkg/mod -v captainhook-gocache:/root/.cache/go-build \
+	$(GO_IMAGE)
+
+.PHONY: build test test-unit test-docker lint fmt up down logs seed
+build:
+	go build ./...
+test:
+	go test $(RACE) -count=1 ./...
+test-unit:
+	CAPTAINHOOK_SKIP_INTEGRATION=1 go test -count=1 ./...
+test-docker:
+	$(DOCKER_GO) sh -c "go vet ./... && go test -race -count=1 ./..."
+lint:
+	$(GOLANGCI_LINT) run ./...
+fmt:
+	$(GOLANGCI_LINT) fmt ./...
+up:
+	$(COMPOSE) up -d --build
+down:
+	$(COMPOSE) down -v
+logs:
+	$(COMPOSE) logs -f
+seed:
+	$(COMPOSE) run --rm hookctl seed --receiver-url http://receiver:9000/demo
