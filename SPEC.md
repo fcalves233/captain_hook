@@ -28,11 +28,11 @@ Exactly-once delivery, per-endpoint FIFO ordering, inbound webhooks, payload tra
 ## 2. Architecture & Repository Layout
 
 ```text
-captain-hook/
+captain_hook/       # module github.com/fcalves233/captain_hook
 ├── cmd/
 │   ├── api/        # JSON API + web dashboard (one binary)
 │   ├── worker/     # claimer, dispatcher, sweeper, heartbeat, retention + purge job
-│   ├── hookctl/    # admin CLI: migrate, create tenant, issue API key, replay
+│   ├── hookctl/    # admin CLI: migrate, create tenant / API key / endpoint, replay
 │   ├── receiver/   # demo receiver: verifies signatures, injects failures, counts duplicates
 │   └── loadtest/   # load + failure-injection harness
 ├── internal/
@@ -50,7 +50,7 @@ captain-hook/
 │   └── metrics/    # Prometheus collectors
 ├── pkg/
 │   └── verify/     # public receiver-side signature verification library
-├── migrations/     # SQL migrations (embedded, run by hookctl / on startup)
+├── migrations/     # SQL migrations (embedded; applied only by `hookctl migrate`, never on startup)
 └── deploy/         # docker-compose, Prometheus config, Grafana dashboard JSON
 ```
 
@@ -115,7 +115,7 @@ States: `pending`, `in_flight`, `delivered`, `retrying`, `dead_letter`.
 | `pending` / `retrying` | `in_flight` | Claimed: due (`next_attempt_at <= NOW()`), endpoint active, breaker allows it, endpoint has budget left. Sets the lease, `attempt_count += 1`, `lease_seq += 1`. |
 | `in_flight` | `delivered` | HTTP 2xx. |
 | `in_flight` | `retrying` | Retryable failure and `attempt_count < max_attempts`. Retryable means 408, 425, 429, 5xx, a temporary redirect (302, 303, 307; redirects are never followed), a network/TLS error or a timeout. `next_attempt_at` = full-jitter backoff, at least `Retry-After`. |
-| `in_flight` | `dead_letter` | Non-retryable 4xx (400, 401, 403, 404, 410, 422, …), a permanent redirect (301, 308, recorded as "endpoint URL moved permanently to `<Location>`") **or** retries exhausted. |
+| `in_flight` | `dead_letter` | Any status that is neither 2xx nor retryable: non-retryable 4xx (400, 401, 403, 404, 410, 422, …), a permanent redirect (301, 308, recorded as "endpoint URL moved permanently to `<Location>`"), any other 3xx (300, 304, …) **or** retries exhausted. |
 | `in_flight` | `pending` / `retrying` | **Released** without sending (queue wait exceeded or shutdown): `attempt_count -= 1`, back to the status it had before the claim. `lease_seq` is **not** decremented. |
 | `in_flight` | `retrying` / `dead_letter` | **Swept**: lease expired (worker crashed or hung). Goes to `dead_letter` if retries are exhausted, otherwise `retrying` and due immediately. |
 | `pending` / `retrying` | `dead_letter` | **Endpoint auto-disabled** (see below): every outstanding attempt for the endpoint, with `last_error = 'endpoint auto-disabled'`. |
@@ -136,7 +136,7 @@ Per endpoint, defaults in brackets:
 
 ## 4. PostgreSQL Schema
 
-PostgreSQL 18+, for its native `uuidv7()`. IDs are UUIDv7, which are time-ordered and so keep B-tree inserts local. Events get their ID from the application, which needs it before the insert. Fan-out rows and manual inserts use the column default.
+PostgreSQL 18+, for its native `uuidv7()`. IDs are UUIDv7, which are time-ordered and so keep B-tree inserts local. Events and endpoints get their IDs from the application, which needs them before the insert: an event's ID goes into the `webhook-id` header, and an endpoint's ID is the AAD of its encrypted signing secret (§6.3). Fan-out rows and all other inserts use the column default.
 
 ```sql
 CREATE TABLE tenants (
@@ -274,6 +274,7 @@ CREATE INDEX idx_delivery_logs_created ON delivery_logs (created_at);   -- reten
 - The target URL is **not** copied onto the attempt. Retries go to the endpoint's *current* URL, so a customer who fixes a typo gets the pending retries.
 - Attempts for a **manually paused** endpoint stay `pending`/`retrying` and resume when it is re-enabled. An **auto-disabled** endpoint's attempts are dead-lettered (§3).
 - **Retention** (worker job, hourly, deletes in batches of 5,000): `delivery_logs` older than 30 days, and events older than 30 days whose attempts are all terminal (`delivered` / `dead_letter`). Attempts cascade with their event. A dead letter older than 30 days can therefore no longer be replayed, and the API docs say so. Idempotency keys become reusable once their event is deleted. Time-partitioning `delivery_logs` is a documented upgrade path, not v1.
+- **`delivery_logs` contents:** `request_headers` is a JSON object of the headers sent, with lowercase names and without `webhook-signature`. `response_body_snip` and `error_message` are sanitised to valid UTF-8 with NUL bytes removed, because Postgres `TEXT` rejects `\x00`.
 - **Bloat** is the main operational cost of using Postgres as a queue. `pg_stat_user_tables.n_dead_tup` for `delivery_attempts` is exported as a metric (§8), alongside the claim-duration histogram.
 
 ---
@@ -298,6 +299,15 @@ WHERE e.tenant_id = $2
   AND (cardinality(e.subscribed_event_types) = 0 OR $3 = ANY (e.subscribed_event_types))
 ON CONFLICT (event_id, endpoint_id) DO NOTHING;
 ```
+**Request body** (`POST /v1/events`, optional `Idempotency-Key` header):
+```json
+{"type":"invoice.paid","timestamp":"2026-12-07T10:15:00Z","data":{ ... }}
+```
+- Only these three fields are allowed. An unknown field, or anything after the JSON object, is rejected with `400 invalid_request`, so a typo like `"timestmp"` can't be silently dropped.
+- `timestamp` is optional, in RFC 3339 format. When it's missing, the server uses the current time. It is truncated to whole seconds and converted to UTC. Past and future values are accepted as given. The value becomes both `events.occurred_at` and the envelope's `timestamp`.
+- `data` is copied into the envelope byte for byte.
+- `request_hash` is the SHA-256 of the raw request bytes. A producer retrying with an `Idempotency-Key` must resend identical bytes; the same JSON with different whitespace or key order counts as a different body (`409`).
+
 Validation: `type` is 1–128 chars from `[a-zA-Z0-9._-]`, `data` is a JSON object, the envelope is at most 256 KB, `Idempotency-Key` is at most 255 chars.
 
 **Waking workers (outside the transaction).** NOTIFY is deliberately *not* part of the ingest transaction. Postgres takes a database-wide lock while committing any transaction that issued `NOTIFY`, which serialises every ingest commit under load. Instead:
@@ -583,7 +593,7 @@ Single replay uses the same statement keyed by `id`. A bulk replay is safe witho
 ## 6. Security
 
 ### 6.1 Tenant authentication
-- API key format: `ch_<8-char prefix>_<32-byte base62 secret>`. Look the key up by prefix, then compare `sha256(secret)` with `subtle.ConstantTimeCompare`. Update `last_used_at` at most once a minute.
+- API key format: `ch_<prefix>_<secret>`. The prefix is 8 lowercase hex chars (4 random bytes). The secret is 32 random bytes encoded as base62 (alphabet `0-9a-zA-Z`), left-padded with `0` to a fixed 43 chars. `key_hash` is the SHA-256 of that 43-char secret string. Look the key up by prefix, then compare `sha256(secret)` with `subtle.ConstantTimeCompare`. Update `last_used_at` at most once a minute.
 - Scopes are checked per route. Revoked keys are rejected. The API never returns a key's secret again after it is created.
 - **Dashboard:** log in with an API key that has the `dashboard` scope. That scope is never granted by default, so an ingest-only key can't open the UI. Logging in sets an HMAC-signed session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, 12h). Every POST carries a CSRF token (double-submit). Templates escape output through `html/template`.
 - Rate limit on ingestion: a per-tenant token bucket at the API (default 500 rps), returning `429` with `Retry-After`. It is enforced per API process, so N replicas allow N× the rate. That's acceptable because it protects against abuse rather than being a contract, and the compose setup runs a single API.
@@ -634,7 +644,7 @@ The `Policy` is **injected**, never global, so tests and local demos can allowli
 - Secret: `whsec_` + base64 of 32 random bytes. The key bytes are the decoded base64 part.
 - Signed content: `{webhook-id}.{webhook-timestamp}.{raw body}`. Signature: `base64(HMAC-SHA256(key, content))`. Header: `webhook-signature: v1,<sig>`, with several space-separated entries while a rotation is in progress.
 - **Rotation:** `POST /v1/endpoints/{id}/rotate-secret` moves the current secret to `prev_*` with a 24-hour expiry and generates a new one. Until the expiry, both signatures are sent, so receivers can switch secrets without downtime.
-- **Encryption at rest:** AES-256-GCM, random 12-byte nonce, `AAD = endpoint id` (a ciphertext copied onto another row won't decrypt). Master keys come from `CAPTAINHOOK_KEYS="1:<b64>,2:<b64>"` with `CAPTAINHOOK_ACTIVE_KEY=2`. The `key_version` column allows re-encrypting under a new key in the background (`hookctl rekey`).
+- **Encryption at rest:** AES-256-GCM, random 12-byte nonce, stored as `nonce || ciphertext`. The plaintext is the full `whsec_…` string, and `AAD` is the endpoint ID's 16 raw bytes, so a ciphertext copied onto another row won't decrypt. Master keys come from `CAPTAINHOOK_KEYS="1:<b64>,2:<b64>"` (standard base64, each exactly 32 bytes) with `CAPTAINHOOK_ACTIVE_KEY=2`. The `key_version` column allows re-encrypting under a new key in the background (`hookctl rekey`).
 - **`pkg/verify`** (for receivers): `verify.New(secret).Verify(r.Header, body)` checks the timestamp tolerance (±5 min) and compares against every `v1` signature with `hmac.Equal`. The demo receiver uses it, and fuzz tests cover header parsing.
 
 ---
@@ -645,8 +655,8 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 
 | Method & path | Purpose |
 |---|---|
-| `POST /v1/events` | Ingest (`Idempotency-Key` header). `202` when new, `200` on an idempotent repeat with the same body, `409 idempotency_key_reused` if the key was already used with a different body. |
-| `GET /v1/events/{id}` | The event and its attempts across endpoints. |
+| `POST /v1/events` | Ingest (body and `Idempotency-Key` header: §5.1). `202 {"id","attempts"}` when new, `200` with the same shape on an idempotent repeat with the same body, `409 idempotency_key_reused` if the key was already used with a different body. |
+| `GET /v1/events/{id}` | The event and its attempts across endpoints (shape below). A malformed ID returns `400`; an unknown ID or another tenant's event returns `404`. |
 | `POST /v1/endpoints` · `GET /v1/endpoints` · `GET/PATCH/DELETE /v1/endpoints/{id}` | Endpoint CRUD. The secret is returned on create only. `PATCH is_active` pauses or resumes; resuming an auto-disabled endpoint behaves like `/enable`. `DELETE` is a soft delete that is purged in the background (§5.10). |
 | `POST /v1/endpoints/{id}/rotate-secret` | Secret rotation (§6.3). |
 | `POST /v1/endpoints/{id}/enable` | Clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters. |
@@ -656,6 +666,24 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 | `POST /v1/attempts/{id}/replay` | Replay one attempt from the DLQ. |
 | `POST /v1/endpoints/{id}/replay` | Bulk replay of an endpoint's DLQ (`{"since": ...}` optional). |
 | `GET /healthz` · `GET /readyz` · `GET /metrics` | Liveness, readiness (database ping), Prometheus. |
+
+**Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes.
+
+**`GET /v1/events/{id}` response.** `payload` is the exact envelope sent on the wire. Attempts are ordered by creation time. Nullable fields are `null` when unset.
+```json
+{
+  "id": "…", "type": "invoice.paid", "idempotency_key": "inv-1",
+  "occurred_at": "2026-12-07T10:15:00Z", "created_at": "…",
+  "payload": {"type": "invoice.paid", "timestamp": "2026-12-07T10:15:00Z", "data": {}},
+  "attempts": [
+    {"id": "…", "endpoint_id": "…", "status": "delivered", "attempt_count": 1, "max_attempts": 15,
+     "next_attempt_at": "…", "last_http_status": 200, "last_error": null,
+     "delivered_at": "…", "created_at": "…", "updated_at": "…"}
+  ]
+}
+```
+
+**Error codes:** `invalid_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `idempotency_key_reused` (409), `payload_too_large` (413), `rate_limited` (429), `internal` (500).
 
 **Dashboard** (`internal/web`; `html/template` + htmx; assets embedded with `embed`, no JS build step). It calls the same service layer as the JSON API, not the API over HTTP.
 - **Overview:** queue depth by status, delivery success rate, open breakers.
@@ -686,7 +714,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 
 ### Test suite
 - **Unit:** backoff bounds, status classification, signing against the official Standard Webhooks test vectors, SSRF policy tables (including IPv4-mapped IPv6), config invariant validation.
-- **Integration** (testcontainers-go, a real Postgres per package):
+- **Integration** (testcontainers-go, a real Postgres per package; needs Docker. `CAPTAINHOOK_SKIP_INTEGRATION=1` skips them locally, and CI never sets it):
   - The claim query respects per-endpoint budget, half-open single-probe, and disabled endpoints.
   - **No head-of-line blocking:** one endpoint holds 100k due rows that are older than everything else (separately: at capacity, breaker open, manually paused). A healthy endpoint's single newer row is still claimed in the first round.
   - **Tenant round-robin:** tenant A has 50 endpoints with work and tenant B has 1, with a batch smaller than A's total. B's endpoint is in the first batch.
@@ -714,11 +742,11 @@ The receiver takes failure profiles per endpoint path (`latency`, `fail_rate`, `
 
 ## 10. Local Development & Delivery
 
-- **Toolchain:** Go 1.26+ (`go 1.26` in `go.mod`), PostgreSQL 18+, Docker with Compose.
+- **Toolchain:** Go 1.26+ (`go 1.26` in `go.mod`, module `github.com/fcalves233/captain_hook`), PostgreSQL 18+, Docker with Compose, GNU make (on Windows, install it or run the targets from Git Bash).
 - **Dependencies:** `jackc/pgx/v5`, `golang.org/x/time/rate`, `google/uuid` (app-side UUIDv7 for event ids), `pressly/goose/v3` (embedded migrations), `prometheus/client_golang`, `testcontainers/testcontainers-go` (tests only), htmx (vendored static file). Routing uses only the standard library, and there is no ORM: the SQL in this document *is* the data layer.
-- **`docker compose up`** starts Postgres, the API with the dashboard, two workers, the receiver, Prometheus and Grafana. `make seed` creates a demo tenant, an API key (with the `dashboard` scope) and endpoints. `make loadtest` runs scenario 3.
+- **`docker compose up`** starts Postgres, a one-shot `hookctl migrate up` that the other services wait for, the API with the dashboard, two workers, the receiver, Prometheus and Grafana. `make seed` runs `hookctl seed`, which creates a demo tenant, an API key (with the `dashboard` scope) and an endpoint pointing at the receiver. `hookctl` prints its results as `key=value` lines on stdout, so scripts can parse them. `make loadtest` runs scenario 3.
 - **CI** (GitHub Actions): `golangci-lint`, `go vet`, `go test -race` with testcontainers, image build.
-- **Config:** environment variables prefixed `CAPTAINHOOK_`, validated at startup (§5.4).
+- **Config:** environment variables prefixed `CAPTAINHOOK_`, validated at startup (§5.4). Worker defaults: claim batch 32, at most 256 deliveries in flight per worker, poll tick 1s.
 
 ---
 
@@ -726,11 +754,13 @@ The receiver takes failure profiles per endpoint path (`latency`, `fail_rate`, `
 
 | # | Scope | Done when |
 |---|---|---|
-| M1 | Schema, migrations, `hookctl` bootstrap, API keys, ingest and fan-out, basic worker (claim → deliver → record) | An event POSTed with curl reaches the demo receiver. Integration tests pass. |
-| M2 | Fair claim (skip-scan + tenant round-robin), retries and backoff, `lease_seq` fencing, sweeper, release on shutdown, DLQ and replay, circuit breaker and auto-disable, worker registry and rate split, coalesced `LISTEN/NOTIFY` | The unverified claim-query assumptions in §5.2 are confirmed, or the fallback is adopted. Head-of-line, chaos and duplicate-claim tests pass under `-race`. |
-| M3 | SSRF policy, Standard Webhooks signing, secret encryption and rotation, `pkg/verify` | Signature test vectors and SSRF tables pass. The receiver verifies every request. |
+| M1 | Schema and migrations, `hookctl` bootstrap (tenant, API key, endpoint), API keys, ingest and fan-out, `GET /v1/events/{id}`, signing secrets encrypted at rest, Standard Webhooks signing, basic worker (simple claim → deliver → record) with status classification, backoff and `lease_seq` fencing, CI | An event POSTed with curl reaches the demo receiver, signed. Signature test vectors pass. Integration tests pass in CI. |
+| M2 | Fair claim (skip-scan + tenant round-robin), sweeper, release on shutdown, DLQ and replay, circuit breaker and auto-disable, worker registry and rate split, coalesced `LISTEN/NOTIFY` | The unverified claim-query assumptions in §5.2 are confirmed, or the fallback is adopted. Head-of-line, chaos and duplicate-claim tests pass under `-race`. |
+| M3 | SSRF policy, secret rotation, `pkg/verify` | SSRF tables pass. The receiver verifies every request with `pkg/verify`. |
 | M4 | Metrics, Grafana, load harness, README with diagram and benchmark results | All four §9 scenarios are run and their numbers published. |
 | M5 | Dashboard and the rest of the API surface | DLQ bulk replay works end to end from the UI. |
+
+The M1 worker uses a simple claim: the oldest due rows across all endpoints, with `FOR UPDATE SKIP LOCKED`. That is the global scan §5.2 rejects, and it exists only until M2 replaces it with the fair claim. It sits behind the same store interface, so dispatch code doesn't change. Until M2, the worker polls on the 1s tick without `LISTEN/NOTIFY`, and a crashed worker's leases aren't swept.
 
 The benchmarks (M4) come before the dashboard (M5) on purpose. The published numbers are the project's strongest evidence, and the dashboard is the part to trim if time runs short.
 
