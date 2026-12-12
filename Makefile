@@ -9,11 +9,18 @@ DOCKER_GO := MSYS_NO_PATHCONV=1 docker run --rm \
 	-v captainhook-gomod:/go/pkg/mod -v captainhook-gocache:/root/.cache/go-build \
 	$(GO_IMAGE)
 
+# On Windows, testcontainers' Docker host auto-detection flakes ("rootless Docker is
+# not supported on Windows") when many test packages start containers at once.
+# Pin Docker Desktop's pipe unless DOCKER_HOST is already set.
+ifeq ($(OS),Windows_NT)
+TEST_ENV := DOCKER_HOST="$${DOCKER_HOST:-npipe:////./pipe/docker_engine}"
+endif
+
 .PHONY: build test test-unit test-docker lint fmt up down logs seed
 build:
 	go build ./...
 test:
-	go test $(RACE) -count=1 ./...
+	$(TEST_ENV) go test $(RACE) -count=1 ./...
 test-unit:
 	CAPTAINHOOK_SKIP_INTEGRATION=1 go test -count=1 ./...
 test-docker:
