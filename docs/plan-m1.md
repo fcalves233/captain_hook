@@ -859,3 +859,7 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 1: wrote the scaffolding files with the editor rather than shell heredocs — a harness safety check rejected the multi-heredoc shell command; no content change.
 - Step 2: `ACTIVE_KEY` defaults to the highest version listed in `KEYS` — "same as `KEYS`" is ambiguous with several keys; the highest is the newest key and equals the only one when there is one.
 - Step 2: `LOG_LEVEL` is matched case-insensitively and every value is whitespace-trimmed — harmless leniency, errors still name the variable.
+- Step 6: `store.InsertTenant` (and `ErrTenantNotFound`) landed in Step 6 rather than Step 7 — the auth integration tests need tenants.
+- Step 6: `CreateKey` rejects scopes outside `KnownScopes` itself, so every caller (hookctl, tests) gets the same check.
+- Step 6: `Authenticator` has an optional `Log` field (nil = `slog.Default()`), and a store failure during auth (not a bad key) gives 500 `internal`.
+- Step 6: scopes live in `auth/keys.go` rather than a separate `scopes.go` — it is a few lines.
