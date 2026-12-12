@@ -880,3 +880,5 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 11: the receiver answers a body over 1 MiB with 413 and logs with the `webhook received` message plus the plan's fields; errors use the shared `httpx` JSON shape.
 - Step 12: the e2e test records requests with its own small handler instead of `cmd/receiver`'s `newHandler`, which lives in `package main` and cannot be imported; it checks the same headers and body.
 - Step 12: `make test` on Windows (`OS=Windows_NT`) pins `DOCKER_HOST=npipe:////./pipe/docker_engine` unless it is set — with 13 test packages, testcontainers' host auto-detection intermittently failed ("rootless Docker is not supported on Windows"); with the pin, 3 of 3 full runs passed. CI and `make test-docker` are unaffected.
+- Step 13: compose uses an `x-app` anchor (shared image `captainhook:dev`, build, env) besides `x-env`, and mounts the Postgres volume at `/var/lib/postgresql`, the data path of the PG 18 image.
+- Step 13: `docker compose run hookctl` depends on `migrate` with `service_completed_successfully`, like api and worker, so `make seed` never races the schema.
