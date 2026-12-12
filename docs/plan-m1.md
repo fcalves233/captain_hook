@@ -863,3 +863,6 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 6: `CreateKey` rejects scopes outside `KnownScopes` itself, so every caller (hookctl, tests) gets the same check.
 - Step 6: `Authenticator` has an optional `Log` field (nil = `slog.Default()`), and a store failure during auth (not a bad key) gives 500 `internal`.
 - Step 6: scopes live in `auth/keys.go` rather than a separate `scopes.go` — it is a few lines.
+- Step 7: `InsertEndpoint` also writes `description` (the plan's SQL omitted it although `hookctl endpoint create --description` sets it); no schema change.
+- Step 7: `hookctl` treats missing required flags, unknown flags, stray arguments and a malformed `--tenant` UUID as usage errors (exit 2); semantic failures (bad URL, unknown scope, unknown tenant, missing `KEYS`) exit 1.
+- Step 7: the `seed` `curl=` line posts `{"type":"invoice.paid","data":{"amount":42}}` with `Idempotency-Key: demo-1`, matching the §7 acceptance.
