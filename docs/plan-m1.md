@@ -877,3 +877,4 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 10: transport error text written to the DB is also made valid UTF-8 (`strings.ToValidUTF8`), as with snippets — Postgres `TEXT` rejects invalid UTF-8 as well as NULs.
 - Step 10: `delivery_logs.error_message` is set for transport errors (and body-read errors after a status); HTTP status failures leave it NULL, since the status column already says it. A decrypt failure logs the fixed `internal: cannot decrypt signing secret` text, also on the dead-letter path (no `retries exhausted:` prefix, as the plan gives the string exactly).
 - Step 10: the worker logs each recorded result at info (`attempt recorded`), `lease_lost` at warn, and record errors at error.
+- Step 11: the receiver answers a body over 1 MiB with 413 and logs with the `webhook received` message plus the plan's fields; errors use the shared `httpx` JSON shape.
