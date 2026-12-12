@@ -856,4 +856,6 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 
 *The implementing agent appends one line per decision taken during the build that this plan didn't specify, and per conflict found between this plan and SPEC.md: `Step N: <what> — <why>`.*
 
-- (empty)
+- Step 1: wrote the scaffolding files with the editor rather than shell heredocs — a harness safety check rejected the multi-heredoc shell command; no content change.
+- Step 2: `ACTIVE_KEY` defaults to the highest version listed in `KEYS` — "same as `KEYS`" is ambiguous with several keys; the highest is the newest key and equals the only one when there is one.
+- Step 2: `LOG_LEVEL` is matched case-insensitively and every value is whitespace-trimmed — harmless leniency, errors still name the variable.
