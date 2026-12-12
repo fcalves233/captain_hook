@@ -76,6 +76,7 @@ Everything in the Step list (§6).
 ## 3. Environment and verified facts
 
 ### 3.1 Machine
+Step 1 copies these facts into `CLAUDE.md` (facts true on any machine) and `CLAUDE.local.md` (facts about this machine). For M1 this section stays the reference. From M2 on, those two files are.
 - Windows 11, Git Bash (POSIX sh). Run every command below from Git Bash at the repo root.
 - Go **1.27.3** locally. `go.mod` must say `go 1.26`: `go mod init` writes the local version, so run `go mod edit -go=1.26` right after. `go mod tidy` then keeps `go 1.26.0` (verified with all dependencies below).
 - **Docker Desktop is running** (engine 29.10.1, Linux containers). testcontainers works against it (verified).
@@ -156,6 +157,7 @@ err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { ... })    // commit/rollb
 Makefile
 README.md                  # M1 quickstart
 go.mod / go.sum            # module github.com/fcalves233/captain_hook, go 1.26
+CLAUDE.md                  # project guidance for Claude Code (CLAUDE.local.md is gitignored)
 .github/workflows/ci.yml
 cmd/api/main.go
 cmd/worker/main.go
@@ -215,11 +217,11 @@ docs/plan-m1.md            # this file
 Each step lists its files, contracts, tests and the commit. "Verify" means: `make build && make lint && make test` pass, then `make test-docker` passes before the step's push, plus anything listed for that step.
 
 ### Step 1 — Scaffolding, Makefile, CI
-**Files:** `go.mod`, `.gitattributes`, `.gitignore`, `.dockerignore`, `.golangci.yml`, `Makefile`, `.github/workflows/ci.yml`, a placeholder `README.md` (one paragraph plus a link to SPEC.md).
+**Files:** `go.mod`, `.gitattributes`, `.gitignore`, `.dockerignore`, `.golangci.yml`, `Makefile`, `.github/workflows/ci.yml`, a placeholder `README.md` (one paragraph plus a link to SPEC.md), `CLAUDE.md`, and `CLAUDE.local.md` (gitignored, never committed).
 
 - `go mod init github.com/fcalves233/captain_hook && go mod edit -go=1.26`. Add dependencies as steps need them, at the pinned versions (§3.3).
 - `.gitattributes`: `* text=auto eol=lf`.
-- `.gitignore`: `/bin/`, `*.exe`, `*.test`, `*.out`, `.env`, `coverage.*`.
+- `.gitignore`: `/bin/`, `*.exe`, `*.test`, `*.out`, `.env`, `coverage.*`, `CLAUDE.local.md`.
 - `.dockerignore`: `.git`, `bin`, `docs`, `*.md`, `.github`.
 - `.golangci.yml` (v2 format):
   ```yaml
@@ -270,8 +272,32 @@ Each step lists its files, contracts, tests and the commit. "Verify" means: `mak
   - `lint`: `actions/checkout@v7`, `actions/setup-go@v7` with `go-version-file: go.mod`, `golangci/golangci-lint-action@v9` with `version: v2.16.0`.
   - `test`: checkout, setup-go, `go vet ./...`, `go test -race -count=1 ./...`. Docker is preinstalled on the runner, so testcontainers works.
 - Add a trivial `doc.go` in `internal/config` so `./...` matches at least one package.
+- `CLAUDE.md` (committed). Write it last, after the Makefile targets above work, so it describes only commands that exist. It's loaded into every future Claude Code session, so keep it under about 60 lines and include only what a session can't easily work out from the code. It holds facts true on any machine:
+  - One line on what the project is, with links to `SPEC.md` (the source of truth) and `docs/plan-m1.md`.
+  - **Commands:** one line each for `make build`, `test`, `test-unit`, `test-docker`, `lint`, `fmt`, `up`, `down`, `logs`, `seed`. Run `make test-docker` before every push. CI is the final race gate.
+  - **Toolchain rules:**
+    - `go.mod` stays at `go 1.26`; if a tool bumps it, run `go mod edit -go=1.26`.
+    - The Makefile must stay GNU Make 3.81 compatible: no `.ONESHELL`, `$(file …)`, `$(let …)`, `&:` or `!=`.
+    - Recipes and scripts are POSIX sh or Go, never Python.
+    - Run `go get` and `go mod tidy` on the host, never inside the `test-docker` container.
+  - **Tests:**
+    - Integration tests use `internal/store/pgtest` and never call `t.Parallel()`.
+    - `CAPTAINHOOK_SKIP_INTEGRATION=1` is the only allowed skip.
+    - Never disable or weaken a test, a lint rule or a CI job to get a pass.
+  - **Package rules:** `internal/disp` must not import `internal/api` or `internal/ingest`; `internal/ingest` must not import `internal/api`. SQL lives in `internal/store`.
+  - A closing line: machine-specific setup is in `CLAUDE.local.md`, if present.
+- `CLAUDE.local.md` (gitignored). Facts true only on this machine, taken from §3.1:
+  - Windows 11 with Git Bash.
+  - The `export PATH="/c/Program Files (x86)/GnuWin32/bin:$PATH"` line for Make.
+  - There's no C compiler, so use `make test-docker` for `-race`.
+  - Docker Desktop must be running.
+  - Host port 5432 is taken by a local PostgreSQL, so compose publishes Postgres on 55432.
+  - Local Go is 1.27.3 while `go.mod` is 1.26.
+  - golangci-lint isn't installed; it runs through `go run`.
+  - `MSYS_NO_PATHCONV=1` is needed for Docker paths in Git Bash.
+  - `make -n` prints a harmless `CreateProcess` error.
 
-**Verify:** `make build`, `make lint`, `make test` and `make test-docker` pass, and `git status` is clean after `make test-docker`. Push, open the draft PR, and confirm both CI jobs are green.
+**Verify:** `make build`, `make lint`, `make test` and `make test-docker` pass, and `git status` is clean after `make test-docker`. `git check-ignore CLAUDE.local.md` prints the path, and `git ls-files CLAUDE.md` lists it after the commit. Push, open the draft PR, and confirm both CI jobs are green.
 **Commit:** `M1 step 1: scaffolding, Makefile, CI`
 
 ### Step 2 — `internal/config`
