@@ -22,7 +22,7 @@ Run `make test-docker` before every push. CI is the final race gate.
 
 ## Tests
 - Integration tests use `internal/store/pgtest` (`TestMain` → `pgtest.Run`) and never call `t.Parallel()`.
-- `CAPTAINHOOK_SKIP_INTEGRATION=1` is the only allowed skip.
+- `CAPTAINHOOK_SKIP_INTEGRATION=1` is the only allowed skip. Set it when running `-fuzz` (fuzz workers re-run `TestMain`).
 - Never disable or weaken a test, a lint rule or a CI job to get a pass.
 
 ## Package rules
