@@ -869,3 +869,6 @@ Pass = all four expectations hold. If one fails, debug with `make logs`, fix, an
 - Step 8: envelope building lives in `validate.go` (`parse`) rather than a separate `envelope.go`; ingest reuses `endpoints.EventTypeRE` so the type rule has one definition.
 - Step 8: `-fuzz` needs `CAPTAINHOOK_SKIP_INTEGRATION=1` because fuzz workers re-run `TestMain` (and so `pgtest.Run`); normal `go test` runs the seeds with integration on. Noted in CLAUDE.md.
 - Step 8: `GET /v1/events/{id}` store queries (`store.GetEvent`) were written with the other event SQL in this step.
+- Step 9: `GET /v1/events/{id}` splices `payload_raw` into the response by hand — `encoding/json` compacts a `json.RawMessage`, which would break the "exact envelope as sent on the wire" contract (whitespace inside `data`).
+- Step 9: the catch-all route also answers wrong-method requests on known paths with 404 `not_found` (ServeMux matches `/` first); there is no 405 in M1.
+- Step 9: an envelope over 256 KB in a body under 300 KiB is also 413 `payload_too_large` (from `ingest.ErrPayloadTooLarge`).
