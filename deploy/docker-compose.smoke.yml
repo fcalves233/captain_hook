@@ -1,0 +1,6 @@
+# Overrides for `make smoke`. The poll tick is far longer than the smoke test's
+# deadlines, so deliveries prove that the API's NOTIFY reaches the workers.
+services:
+  worker:
+    environment:
+      CAPTAINHOOK_POLL_INTERVAL: 10m

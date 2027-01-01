@@ -776,7 +776,7 @@ The receiver takes failure profiles per endpoint path (`latency`, `fail_rate`, `
 - **Toolchain:** Go 1.26+ (`go 1.26` in `go.mod`, module `github.com/fcalves233/captain_hook`), PostgreSQL 18+, Docker with Compose, GNU make (on Windows, install it or run the targets from Git Bash).
 - **Dependencies:** `jackc/pgx/v5`, `golang.org/x/time/rate`, `google/uuid` (app-side UUIDv7 for event ids), `pressly/goose/v3` (embedded migrations), `prometheus/client_golang`, `testcontainers/testcontainers-go` (tests only), htmx (vendored static file). Routing uses only the standard library, and there is no ORM: the SQL in this document *is* the data layer.
 - **`docker compose up`** starts Postgres, a one-shot `hookctl migrate up` that the other services wait for, the API with the dashboard, two workers, the receiver, Prometheus and Grafana. `make seed` runs `hookctl seed`, which creates a demo tenant, an API key (with the `dashboard` scope) and an endpoint pointing at the receiver. `hookctl` prints its results as `key=value` lines on stdout, so scripts can parse them. `make loadtest` runs scenario 3.
-- **CI** (GitHub Actions): `golangci-lint`, `go vet`, `go test -race` with testcontainers, image build.
+- **CI** (GitHub Actions): `golangci-lint`, `go vet`, `go test -race` with testcontainers, and `make smoke`, which builds the image and checks the compose stack end to end (migrate, seed, deliver, replay, graceful stop).
 - **Config:** environment variables prefixed `CAPTAINHOOK_`, validated at startup (§5.4). Worker defaults: claim batch 32, at most 256 deliveries in flight per worker, poll tick 1s.
 
 ---

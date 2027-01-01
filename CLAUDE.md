@@ -11,6 +11,7 @@ Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SP
 - `make fmt`: gofmt + goimports via golangci-lint
 - `make up` / `make down` / `make logs`: docker compose stack in `deploy/`
 - `make seed`: `hookctl seed` against the compose stack (demo tenant, API key, endpoint)
+- `make smoke`: builds the image and checks the compose stack end to end in its own project (needs the same ports as `make up`)
 
 Run `make test-docker` before every push. CI is the final race gate.
 

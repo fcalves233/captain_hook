@@ -26,7 +26,9 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "captainhook", "-d", "captainhook"]
+      # Over TCP: while the image initialises a new volume, a temporary server
+      # answers on the Unix socket only, and would look ready too early.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "captainhook", "-d", "captainhook"]
       interval: 2s
       retries: 30
 

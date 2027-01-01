@@ -29,3 +29,11 @@ jobs:
       - run: docker pull postgres:18
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+
+  # Builds the image and runs the compose stack end to end.
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: make smoke

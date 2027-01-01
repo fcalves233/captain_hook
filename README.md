@@ -109,6 +109,7 @@ make test          # unit + integration (testcontainers starts postgres:18 per p
 make test-unit     # unit only (CAPTAINHOOK_SKIP_INTEGRATION=1)
 make test-docker   # go vet + go test -race inside golang:1.26 (for hosts without cgo)
 make lint          # golangci-lint v2
+make smoke         # build the image, run the compose stack end to end, tear it down
 ```
 
-`test/e2e` runs the whole path in one process: API → Postgres → worker → receiver, with signature verification. `test/chaos` kills a real worker process mid-run and checks that every event still arrives. CI (GitHub Actions) runs lint, `go vet` and `go test -race` including the integration tests.
+`test/e2e` runs the whole path in one process: API → Postgres → worker → receiver, with signature verification. `test/chaos` kills a real worker process mid-run and checks that every event still arrives. `make smoke` uses its own compose project, so it never deletes the data of a `make up` stack, but it needs the same ports: run `make down` first. CI (GitHub Actions) runs lint, `go vet`, `go test -race` including the integration tests, and the smoke test.
