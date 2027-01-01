@@ -1,6 +1,6 @@
 # Captain Hook
 
-Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SPEC.md) is the source of truth; the M1 build plan is [docs/plan-m1.md](docs/plan-m1.md).
+Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SPEC.md) is the source of truth; the current build plan is [docs/plan-m2.md](docs/plan-m2.md). [docs/plan-m1.md](docs/plan-m1.md) is history.
 
 ## Commands
 - `make build`: `go build ./...`

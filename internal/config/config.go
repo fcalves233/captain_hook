@@ -27,6 +27,11 @@ type Worker struct {
 	BatchSize, MaxInFlight int
 
 	PollInterval, LeaseTTL, MaxQueueWait, RequestTimeout, RecordTimeout, ShutdownGrace time.Duration
+
+	SweepInterval, HeartbeatInterval time.Duration
+
+	BreakerThreshold int
+	AutoDisableAfter time.Duration
 }
 
 // Hookctl is the configuration of cmd/hookctl. Keys and ActiveKey are optional:
@@ -181,7 +186,7 @@ func LoadAPI(getenv func(string) string) (API, error) {
 }
 
 // LoadWorker loads the worker configuration and enforces the lease timing
-// invariant MaxQueueWait + RequestTimeout + RecordTimeout < LeaseTTL (SPEC §5.4).
+// invariant (SPEC §5.4) and the heartbeat limit.
 func LoadWorker(getenv func(string) string) (Worker, error) {
 	l := &loader{getenv: getenv}
 	c := Worker{
@@ -196,6 +201,11 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 		RequestTimeout: l.duration("REQUEST_TIMEOUT", 10*time.Second),
 		RecordTimeout:  l.duration("RECORD_TIMEOUT", 5*time.Second),
 		ShutdownGrace:  l.duration("SHUTDOWN_GRACE", 20*time.Second),
+
+		SweepInterval:     l.duration("SWEEP_INTERVAL", 15*time.Second),
+		HeartbeatInterval: l.duration("HEARTBEAT_INTERVAL", 10*time.Second),
+		BreakerThreshold:  l.posInt("BREAKER_THRESHOLD", 10),
+		AutoDisableAfter:  l.duration("AUTO_DISABLE_AFTER", 120*time.Hour),
 	}
 	c.ActiveKey = l.activeKey(c.Keys)
 	if l.err != nil {
@@ -210,15 +220,21 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 // ErrLeaseInvariant is returned when the lease timing invariant does not hold.
 var ErrLeaseInvariant = errors.New("lease timing invariant violated")
 
-// Validate checks the lease timing invariant (SPEC §5.4). The phase before the
-// request is bounded by MaxQueueWait, but the worker's LoadJobs call right after
-// Claim is bounded by RecordTimeout, so the larger of the two is counted.
+// maxHeartbeat keeps two heartbeats inside the 30s live window, so one missed
+// beat can't drop a worker from the registry (SPEC §5.10).
+const maxHeartbeat = 15 * time.Second
+
+// Validate checks the lease timing invariant (SPEC §5.4) and the heartbeat
+// limit. Claim + load share one RecordTimeout deadline and run before the queue
+// wait, so that phase is added to the others.
 func (c Worker) Validate() error {
-	pre := max(c.MaxQueueWait, c.RecordTimeout)
-	sum := pre + c.RequestTimeout + c.RecordTimeout
+	sum := c.RecordTimeout + c.MaxQueueWait + c.RequestTimeout + c.RecordTimeout
 	if sum >= c.LeaseTTL {
-		return fmt.Errorf("%w: max(%sMAX_QUEUE_WAIT (%s), %sRECORD_TIMEOUT (%s)) + %sREQUEST_TIMEOUT (%s) + %sRECORD_TIMEOUT (%s) = %s must be < %sLEASE_TTL (%s)",
-			ErrLeaseInvariant, prefix, c.MaxQueueWait, prefix, c.RecordTimeout, prefix, c.RequestTimeout, prefix, c.RecordTimeout, sum, prefix, c.LeaseTTL)
+		return fmt.Errorf("%w: %sRECORD_TIMEOUT (%s) + %sMAX_QUEUE_WAIT (%s) + %sREQUEST_TIMEOUT (%s) + %sRECORD_TIMEOUT (%s) = %s must be < %sLEASE_TTL (%s)",
+			ErrLeaseInvariant, prefix, c.RecordTimeout, prefix, c.MaxQueueWait, prefix, c.RequestTimeout, prefix, c.RecordTimeout, sum, prefix, c.LeaseTTL)
+	}
+	if c.HeartbeatInterval >= maxHeartbeat {
+		return fmt.Errorf("%sHEARTBEAT_INTERVAL: must be < %s, got %s", prefix, maxHeartbeat, c.HeartbeatInterval)
 	}
 	return nil
 }

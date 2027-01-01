@@ -190,3 +190,19 @@ func TestSeed(t *testing.T) {
 		t.Error("second seed did not create a second tenant")
 	}
 }
+
+func TestEndpointConcurrencyLimit(t *testing.T) {
+	h := newHarness(t)
+	tenant := h.mustRun("tenant", "create", "--name", "acme")["tenant_id"]
+	code, _, stderr := h.run("endpoint", "create", "--tenant", tenant, "--url", "https://example.com/", "--concurrency", "65")
+	if code != 1 || !strings.Contains(stderr, "concurrency must be at most 64") {
+		t.Fatalf("65: exit %d %s", code, stderr)
+	}
+	if n := h.count("SELECT count(*) FROM endpoints"); n != 0 {
+		t.Fatalf("%d endpoints inserted", n)
+	}
+	h.mustRun("endpoint", "create", "--tenant", tenant, "--url", "https://example.com/", "--concurrency", "64")
+	if n := h.count("SELECT count(*) FROM endpoints WHERE max_concurrency = 64"); n != 1 {
+		t.Fatalf("%d endpoints with 64", n)
+	}
+}

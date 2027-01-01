@@ -269,7 +269,7 @@ func (c *cli) endpointCreate(ctx context.Context, args []string, stderr io.Write
 	types := fs.String("types", "", "comma-separated event types (default: all)")
 	desc := fs.String("description", "", "description")
 	rps := fs.Int("rps", 25, "rate limit, requests per second")
-	conc := fs.Int("concurrency", 8, "max concurrent deliveries")
+	conc := fs.Int("concurrency", 8, fmt.Sprintf("max concurrent deliveries (1-%d)", endpoints.MaxConcurrency))
 	if err := parse(fs, args); err != nil {
 		return err
 	}

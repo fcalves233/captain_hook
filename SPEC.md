@@ -612,7 +612,7 @@ WHERE id = ANY (ARRAY(
 - **Locking.** Each transaction first locks the endpoint row with `FOR NO KEY UPDATE` and then touches attempts. `FOR UPDATE` would block ingest, because fan-out's foreign-key check takes `FOR KEY SHARE` on the endpoint. Single replay locks the endpoint the same way, then runs one plain `UPDATE … WHERE id = $1 AND status = 'dead_letter'`; no row updated means `not_dead_letter`. It must never lock the attempt with `SELECT … FOR UPDATE`: recording a result locks the attempt and then the endpoint, so the two would deadlock.
 - **Refusals.** A soft-deleted endpoint gives `404`. An auto-disabled endpoint gives `409 endpoint_disabled` (checked before `not_dead_letter`), because the sweeper would dead-letter the attempts again (§5.8); use `/enable` with `replay`. A manually paused endpoint is allowed, and its attempts wait for the resume.
 - **Pacing.** None is needed: the claim budget and token bucket already throttle delivery to the endpoint.
-- **Enable.** `POST /v1/endpoints/{id}/enable` sets `is_active = TRUE` and clears `auto_disabled_at`, `disabled_reason` and the breaker state in one transaction. With `{"replay": true}` it then runs the bulk replay. Both parts are idempotent.
+- **Enable.** `POST /v1/endpoints/{id}/enable` sets `is_active = TRUE` and clears `auto_disabled_at`, `disabled_reason` and the breaker state in one transaction. With `{"replay": true}` it then runs the bulk replay, which also requires the `attempts:replay` scope, checked before anything is written (§7). Both parts are idempotent.
 - After any replay or enable, the workers are notified (§5.1).
 
 ### 5.10 Worker registry & endpoint purge
@@ -690,7 +690,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 | `GET /v1/events/{id}` | The event and its attempts across endpoints (shape below). A malformed ID returns `400`; an unknown ID or another tenant's event returns `404`. |
 | `POST /v1/endpoints` · `GET /v1/endpoints` · `GET/PATCH/DELETE /v1/endpoints/{id}` | Endpoint CRUD. The secret is returned on create only. `max_concurrency` is 1–64 (§5.2). `PATCH is_active` pauses or resumes; resuming an auto-disabled endpoint behaves like `/enable`. `DELETE` is a soft delete that is purged in the background (§5.10). |
 | `POST /v1/endpoints/{id}/rotate-secret` | Secret rotation (§6.3). |
-| `POST /v1/endpoints/{id}/enable` | Activate the endpoint and clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters. `200 {"id","is_active":true,"replayed":n}`. |
+| `POST /v1/endpoints/{id}/enable` | Activate the endpoint and clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters, and then the key needs `attempts:replay` as well. `200 {"id","is_active":true,"replayed":n}`. |
 | `POST /v1/endpoints/{id}/test` | Send a `captainhook.ping` event to this endpoint only. |
 | `GET /v1/attempts?status=&endpoint_id=` | List or filter attempts (for example the DLQ). |
 | `GET /v1/attempts/{id}/logs` | Every execution with headers, status, snippet and timing. |
@@ -698,7 +698,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 | `POST /v1/endpoints/{id}/replay` | Bulk replay of an endpoint's DLQ (`{"since": "<RFC 3339>"}` optional, compared with the attempt's `created_at`). `200 {"replayed": n}`, or `409 endpoint_disabled`. |
 | `GET /healthz` · `GET /readyz` · `GET /metrics` | Liveness, readiness (database ping), Prometheus. |
 
-**Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes.
+**Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes. `/enable` with `{"replay": true}` needs **both** `endpoints:manage` and `attempts:replay`: a key without replay rights gets `403 forbidden` and nothing changes, so managing endpoints never implies replaying.
 
 **`GET /v1/events/{id}` response.** `payload` is the exact envelope sent on the wire. Attempts are ordered by creation time. Nullable fields are `null` when unset.
 ```json

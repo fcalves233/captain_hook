@@ -80,6 +80,7 @@ func TestEventReachesReceiverSigned(t *testing.T) {
 	cfg := config.Worker{
 		BatchSize: 32, MaxInFlight: 256, PollInterval: 50 * time.Millisecond, LeaseTTL: 30 * time.Second,
 		MaxQueueWait: 5 * time.Second, RequestTimeout: 10 * time.Second, RecordTimeout: 5 * time.Second, ShutdownGrace: 20 * time.Second,
+		SweepInterval: 15 * time.Second, HeartbeatInterval: 10 * time.Second, BreakerThreshold: 10, AutoDisableAfter: 120 * time.Hour,
 	}
 	wctx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()

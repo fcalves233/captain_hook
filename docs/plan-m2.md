@@ -305,14 +305,15 @@ func (s *Store) EnableEndpoint(ctx context.Context, tenantID, endpointID uuid.UU
 |---|---|---|
 | `POST /v1/attempts/{id}/replay` | `attempts:replay` | `200 {"id":"…","status":"pending"}` |
 | `POST /v1/endpoints/{id}/replay` | `attempts:replay` | `200 {"replayed":n}` |
-| `POST /v1/endpoints/{id}/enable` | `endpoints:manage` | `200 {"id":"…","is_active":true,"replayed":n}` |
+| `POST /v1/endpoints/{id}/enable` | `endpoints:manage`, plus `attempts:replay` when `replay` is true | `200 {"id":"…","is_active":true,"replayed":n}` |
 
 - Body: at most 4 KiB, otherwise `413 payload_too_large`. Empty means defaults. Otherwise a JSON object with only `since` (bulk replay, RFC 3339) or only `replay` (enable, bool). An unknown field, trailing data, or any body on single replay other than empty or `{}` → `400 invalid_request`.
+- `enable` with `{"replay": true}` from a key without `attempts:replay` → `403 forbidden`, before any database write: the endpoint stays disabled. Without `replay`, `endpoints:manage` is enough.
 - A malformed id → `400`. `ErrNotFound` → `404`. `ErrNotDeadLetter` → `409 not_dead_letter`. `ErrEndpointDisabled` → `409 endpoint_disabled`.
 - Bulk replay and enable extend their write deadline to 60s with `http.NewResponseController(w).SetWriteDeadline` (the server's `WriteTimeout` is 15s).
 - `api.Server` gains `Notify func()`, called after each success.
 
-**Tests (integration):** success, each error, scopes (403) and another tenant's ids (404) for every route; body validation; `enable` with and without `replay`; the notify hook fires only on success.
+**Tests (integration):** success, each error, scopes (403) and another tenant's ids (404) for every route; body validation; `enable` with and without `replay`; `enable` with `replay` but without `attempts:replay` → 403 and nothing changed; the notify hook fires only on success.
 **Commit:** `M2 step 9: replay and enable API`
 
 ### Step 10 — Chaos test (`test/chaos`)
@@ -441,9 +442,12 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 | D16 | Accepted limits | A worker's 256 slots can fill up with many slow endpoints at once (measured in M4). A sweep racing an `/enable` can dead-letter a straggler, which can be replayed |
 | D17 | `max_concurrency` | At most 64, a quarter of a default worker's slots, so one slow endpoint can't block the queue |
 | D18 | Single replay | Conditional `UPDATE`, never a row lock on the attempt, because that deadlocks with result recording |
+| D19 | Scope for `/enable` with `replay` | Needs `attempts:replay` on top of `endpoints:manage` (chosen by the project owner before the build started); otherwise a key without replay rights could bulk-replay |
 
 ---
 
 ## 9. Implementation log
 
 *Append one line per decision this plan didn't specify, and per conflict found between this plan and SPEC.md: `Step N: <what> — <why>`.*
+
+- Before Step 1: `/enable` with `{"replay": true}` also requires `attempts:replay` (D19) — project owner's decision; SPEC §5.9 and §7 updated.
