@@ -1,5 +1,5 @@
-// Command hookctl is the admin CLI: migrations and bootstrap of tenants, API
-// keys and endpoints. Results go to stdout as key=value lines; logs and errors
+// Command hookctl is the admin CLI: migrations, bootstrap of tenants, API keys
+// and endpoints, and dead-letter replay. Results go to stdout as key=value lines; logs and errors
 // go to stderr. Exit codes: 0 ok, 1 error, 2 usage.
 package main
 
@@ -37,6 +37,9 @@ const usage = `usage: hookctl <group> <action> [flags]
   tenant create   --name NAME
   apikey create   --tenant ID --name NAME [--scopes a,b]
   endpoint create --tenant ID --url URL [--types a,b] [--description D] [--rps 25] [--concurrency 8]
+  endpoint enable --tenant ID --endpoint ID [--replay]
+  endpoint replay --tenant ID --endpoint ID [--since RFC3339]
+  attempt replay  --tenant ID --attempt ID
   seed            --receiver-url URL [--name demo]
 `
 
@@ -96,6 +99,12 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fn = c.apikeyCreate
 	case "endpoint create":
 		fn = c.endpointCreate
+	case "endpoint enable":
+		fn = c.endpointEnable
+	case "endpoint replay":
+		fn = c.endpointReplay
+	case "attempt replay":
+		fn = c.attemptReplay
 	case "seed":
 		fn = c.seed
 	default:
@@ -183,13 +192,15 @@ func splitList(s string) []string {
 	return out
 }
 
-func parseTenant(s string) (uuid.UUID, error) {
+func parseID(flagName, s string) (uuid.UUID, error) {
 	id, err := uuid.Parse(s)
 	if err != nil {
-		return uuid.Nil, errUsage{fmt.Sprintf("--tenant: invalid UUID %q", s)}
+		return uuid.Nil, errUsage{fmt.Sprintf("--%s: invalid UUID %q", flagName, s)}
 	}
 	return id, nil
 }
+
+func parseTenant(s string) (uuid.UUID, error) { return parseID("tenant", s) }
 
 func (c *cli) migrate(action string) func(context.Context, []string, io.Writer) error {
 	return func(ctx context.Context, args []string, stderr io.Writer) error {
