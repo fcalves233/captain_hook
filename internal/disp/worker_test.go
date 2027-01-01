@@ -99,6 +99,7 @@ func (e *env) startWorker(cfg config.Worker) (*Worker, context.CancelFunc, <-cha
 func (e *env) startWorkerWith(cfg config.Worker, st Store) (*Worker, context.CancelFunc, <-chan error) {
 	e.t.Helper()
 	w := New(cfg, st, e.kr, NewHTTPClient(nil), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w.rand = func(n int64) int64 { return n - 1 } // the longest delay: a random one can be too short to observe
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	stopped := make(chan struct{})
@@ -272,7 +273,7 @@ func TestDeliver503(t *testing.T) {
 	id, _ := e.event()
 	e.startWorker(testConfig())
 	a := e.waitStatus(id, 10*time.Second)
-	if a.Status != "retrying" || a.DueInSeconds <= 0 || a.LastError == nil || *a.LastError != "HTTP 503" || a.AttemptCount != 1 ||
+	if a.Status != "retrying" || a.DueInSeconds < 20 || a.DueInSeconds > 30 || a.LastError == nil || *a.LastError != "HTTP 503" || a.AttemptCount != 1 ||
 		a.LastHTTP == nil || *a.LastHTTP != 503 {
 		t.Fatalf("attempt %+v", a)
 	}

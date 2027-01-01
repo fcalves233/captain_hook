@@ -50,7 +50,7 @@ M2 is done when **all** of these hold:
 | Not in M2 | Milestone |
 |---|---|
 | SSRF policy, secret rotation, `pkg/verify` | M3 |
-| Metrics, receiver failure profiles, `cmd/loadtest`, per-tenant ingest rate limit | M4 |
+| Metrics, receiver failure profiles, `cmd/loadtest`, per-tenant ingest rate limit, limit on concurrent bulk replays | M4 |
 | Endpoint CRUD, `/test`, `/rotate-secret`, attempt listing and logs routes, dashboard | M5 |
 | Retention and endpoint purge jobs | M5 (they were unassigned; SPEC §11 now says so) |
 
@@ -439,7 +439,7 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 | D13 | `max_concurrency` changes | Swap the semaphore; holders release the one they acquired |
 | D14 | Notifier and listener | One dedicated connection each, outside the pool |
 | D15 | Chaos test | Kills a real worker process rather than simulating a crash in-process |
-| D16 | Accepted limits | A worker's 256 slots can fill up with many slow endpoints at once (measured in M4). If an endpoint is auto-disabled while a replay runs, the sweeper dead-letters the replayed attempts again |
+| D16 | Accepted limits | A worker's 256 slots can fill up with many slow endpoints at once (measured in M4). If an endpoint is auto-disabled while a replay runs, the sweeper dead-letters the replayed attempts again. Many bulk replays at once can use up the API's connection pool and delay its other requests; delivery isn't affected (revisit with the API rate limits in M4, SPEC §7) |
 | D17 | `max_concurrency` | At most 64, a quarter of a default worker's slots, so one slow endpoint can't block the queue |
 | D18 | Single replay | Conditional `UPDATE`, never a row lock on the attempt, which would make a replay wait for a result that is being recorded |
 | D19 | Scope for `/enable` with `replay` | Needs `attempts:replay` on top of `endpoints:manage` (chosen by the project owner before the build started); otherwise a key without replay rights could bulk-replay |
@@ -473,3 +473,6 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 - Independent review: tests added for the replay cutoff, aborted requests at the end of the shutdown grace, repeated sweep batches and the listener's reconnect delay — removing any of these passed the whole suite before.
 - Independent review: the pool size stays pgx's default, and the README now says how to change it — with the lock gone, 4 connections are enough for isolation, and a larger default would only use up Postgres' connection limit.
 - Independent review: `hookctl migrate` parses the database URL like the services do — they share one URL in compose, and Postgres rejects `pool_max_conns`, so the README's advice would have kept the stack from starting.
+- Independent review: concurrent bulk replays aren't limited in M2 (D16) — 8 at once over 100k dead letters delayed an unrelated API query by up to about a second on a 4-connection pool. Delivery isn't affected, so the limit is left to M4's API rate limits.
+- After the independent review: repeated the §6 acceptance on the new code, polling instead of the two long sleeps; every expectation holds, and the worker log has no errors. In an earlier pass, compose recreated the Postgres container during `make seed`. The workers reconnected by themselves and every expectation still held. The cause is unknown: it didn't happen again in 7 further runs.
+- After the independent review: the worker tests use the longest retry delay instead of a random one — `TestDeliver503` (from M1) failed once because the random delay was about 1 ms, so the retry was already due when the test looked. `TestNextDelay` still covers the random range.
