@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 
@@ -32,6 +33,9 @@ type fixture struct {
 	srv    *httptest.Server
 	tenant uuid.UUID
 	key    string
+	ep     uuid.UUID
+
+	notified atomic.Int32 // calls of the Notify hook
 }
 
 func setup(t *testing.T) *fixture {
@@ -39,15 +43,16 @@ func setup(t *testing.T) *fixture {
 	st := &store.Store{Pool: pgtest.Pool(t)}
 	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	s := &Server{Store: st, Auth: &auth.Authenticator{Store: st, Log: log}, Ingest: &ingest.Service{Store: st}, Log: log}
-	srv := httptest.NewServer(s.Handler())
-	t.Cleanup(srv.Close)
-	f := &fixture{t: t, st: st, srv: srv}
+	f := &fixture{t: t, st: st}
+	s.Notify = func() { f.notified.Add(1) }
+	f.srv = httptest.NewServer(s.Handler())
+	t.Cleanup(f.srv.Close)
 	f.tenant, f.key = f.newTenant(nil)
 	kr, err := secrets.ParseKeyring("1:"+base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32)), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := endpoints.Create(t.Context(), st, kr, endpoints.Params{TenantID: f.tenant, URL: "https://example.com/"}, false); err != nil {
+	if f.ep, _, err = endpoints.Create(t.Context(), st, kr, endpoints.Params{TenantID: f.tenant, URL: "https://example.com/"}, false); err != nil {
 		t.Fatal(err)
 	}
 	return f

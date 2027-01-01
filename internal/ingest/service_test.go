@@ -197,3 +197,26 @@ func TestConcurrentSameKey(t *testing.T) {
 		t.Fatalf("event rows = %d %v", rows, err)
 	}
 }
+
+func TestNotifyHook(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	tn, noEndpoints := f.tenant(t), f.tenant(t)
+	f.endpoint(t, tn)
+	calls := 0
+	f.svc.Notify = func() { calls++ }
+	body := []byte(`{"type":"a","data":{}}`)
+
+	if _, err := f.svc.Ingest(ctx, tn, "k", body); err != nil || calls != 1 {
+		t.Fatalf("new event: %d calls, %v", calls, err)
+	}
+	if _, err := f.svc.Ingest(ctx, tn, "k", body); err != nil || calls != 1 {
+		t.Fatalf("idempotent repeat: %d calls, %v", calls, err)
+	}
+	if _, err := f.svc.Ingest(ctx, tn, "", []byte(`{"type":"a","data":[]}`)); err == nil || calls != 1 {
+		t.Fatalf("validation error: %d calls, %v", calls, err)
+	}
+	if _, err := f.svc.Ingest(ctx, noEndpoints, "", body); err != nil || calls != 1 {
+		t.Fatalf("event without attempts: %d calls, %v", calls, err)
+	}
+}

@@ -1,6 +1,6 @@
 # Captain Hook
 
-Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SPEC.md) is the source of truth; the M1 build plan is [docs/plan-m1.md](docs/plan-m1.md).
+Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SPEC.md) is the source of truth; the current build plan is [docs/plan-m2.md](docs/plan-m2.md). [docs/plan-m1.md](docs/plan-m1.md) is history.
 
 ## Commands
 - `make build`: `go build ./...`
@@ -11,6 +11,7 @@ Multi-tenant outbound webhook delivery platform in Go + PostgreSQL. [SPEC.md](SP
 - `make fmt`: gofmt + goimports via golangci-lint
 - `make up` / `make down` / `make logs`: docker compose stack in `deploy/`
 - `make seed`: `hookctl seed` against the compose stack (demo tenant, API key, endpoint)
+- `make smoke`: builds the image and checks the compose stack end to end in its own project (needs the same ports as `make up`)
 
 Run `make test-docker` before every push. CI is the final race gate.
 

@@ -232,7 +232,7 @@ CREATE INDEX idx_attempts_endpoint_due ON delivery_attempts (endpoint_id, next_a
 -- Sweeper.
 CREATE INDEX idx_attempts_stale_lease ON delivery_attempts (locked_until)
     WHERE status = 'in_flight';
--- Per-endpoint in-flight counting (claim budget), DLQ views, bulk replay.
+-- DLQ views, bulk replay.
 CREATE INDEX idx_attempts_endpoint_status ON delivery_attempts (endpoint_id, status);
 -- Tenant listings in API/dashboard.
 CREATE INDEX idx_attempts_tenant_created ON delivery_attempts (tenant_id, created_at DESC);
@@ -321,8 +321,8 @@ The poller wakes on `LISTEN captainhook_work` (one dedicated connection, coalesc
 **Why not one global scan?** Taking the N oldest due rows and then filtering by endpoint budget blocks the whole queue behind one endpoint. A single endpoint with a 100k backlog, an open breaker or a manual pause fills the scan window with rows that can never be claimed, and other tenants' newer work never gets looked at. So the claim picks **endpoints first, rows second**:
 
 1. **`queued`** is a loose index scan (a recursive skip-scan) over `idx_attempts_endpoint_due`. It returns one row per endpoint with queued work, along with that endpoint's oldest `next_attempt_at`, which is the first index entry for it. Its cost grows with the number of *endpoints that have queued work*, not with the number of queued rows. A blocked endpoint costs one index seek per round, however big its backlog.
-2. **`ready`** keeps endpoints that have due work, are active, aren't open-breaker, and have free budget. The budget is their free concurrency *counted across all workers in the database*, or 1 when half-open. It is further limited by this worker's claim cap for the endpoint, if there is one (§5.3).
-3. **`ranked`**, **`wanted`** and **`alloc`** order the ready endpoints **round-robin by tenant**: every tenant's oldest endpoint first, then every tenant's second, and so on. They keep at most one batch worth of endpoints, count how many rows each really has due (up to its budget), and hand out the batch greedily in that order.
+2. **`in_flight`** counts what is in flight, once per claim, by endpoint. **`ready`** keeps endpoints that have due work, are active, aren't open-breaker, and have free budget. The budget is their free concurrency *counted across all workers in the database*, or 1 when half-open. It is further limited by this worker's claim cap for the endpoint, if there is one (§5.3).
+3. **`ranked`**, **`wanted`** and **`alloc`** order the ready endpoints **round-robin by tenant**: every tenant's oldest endpoint first, then every tenant's second, and so on. Between tenants of equal rank, the one with the fewest attempts in flight (**`busy`**) goes first. Without that, a saturated worker, which claims one freed slot at a time, would give every slot to the tenant with the oldest backlog. They keep at most one batch worth of endpoints, count how many rows each really has due (up to its budget), and hand out the batch greedily in that order.
 4. **`due`** uses a per-endpoint `LATERAL` to claim up to `take` of that endpoint's oldest due rows with `FOR UPDATE SKIP LOCKED`. Under the row lock the `WHERE` is re-checked against the latest row version.
 
 Parameters: `$1` batch size, `$2` worker id, `$3` lease seconds, `$4` breaker threshold, `$5`/`$6` the claim caps (endpoint ids and limits, usually empty).
@@ -340,25 +340,34 @@ WITH RECURSIVE queued AS (
         WHERE status IN ('pending', 'retrying') AND endpoint_id > q.endpoint_id
         ORDER BY endpoint_id, next_attempt_at LIMIT 1) n
 ),
+in_flight AS MATERIALIZED (
+    SELECT tenant_id, endpoint_id, count(*) AS n FROM delivery_attempts
+    WHERE status = 'in_flight' GROUP BY tenant_id, endpoint_id
+),
 ready AS (
     SELECT e.id AS endpoint_id, e.tenant_id, q.next_attempt_at AS oldest_due,
            LEAST(CASE WHEN e.consecutive_failures >= $4::int THEN 1 ELSE e.max_concurrency END
-                 - (SELECT count(*) FROM delivery_attempts f
-                    WHERE f.endpoint_id = e.id AND f.status = 'in_flight'), c.cap) AS free
+                 - COALESCE(f.n, 0), c.cap) AS free
     FROM queued q
     JOIN endpoints e ON e.id = q.endpoint_id
+    LEFT JOIN in_flight f ON f.endpoint_id = e.id
     LEFT JOIN unnest($5::uuid[], $6::int[]) AS c(endpoint_id, cap) ON c.endpoint_id = e.id
     WHERE q.next_attempt_at <= NOW() AND e.is_active
       AND (e.disabled_until IS NULL OR e.disabled_until <= NOW())
 ),
+busy AS (
+    SELECT tenant_id, SUM(n) AS n FROM in_flight GROUP BY tenant_id
+),
 ranked AS (
-    SELECT r.*, ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY oldest_due, endpoint_id) AS tenant_rank
-    FROM ready r WHERE free > 0
-    ORDER BY tenant_rank, oldest_due, endpoint_id
+    SELECT r.*, COALESCE(b.n, 0) AS tenant_busy,
+           ROW_NUMBER() OVER (PARTITION BY r.tenant_id ORDER BY r.oldest_due, r.endpoint_id) AS tenant_rank
+    FROM ready r LEFT JOIN busy b ON b.tenant_id = r.tenant_id
+    WHERE r.free > 0
+    ORDER BY tenant_rank, tenant_busy, oldest_due, endpoint_id
     LIMIT $1::int
 ),
 wanted AS (
-    SELECT r.endpoint_id, r.tenant_rank, r.oldest_due, d.n
+    SELECT r.endpoint_id, r.tenant_rank, r.tenant_busy, r.oldest_due, d.n
     FROM ranked r
     CROSS JOIN LATERAL (
         SELECT count(*) AS n FROM (
@@ -370,7 +379,7 @@ wanted AS (
 alloc AS (
     SELECT endpoint_id, LEAST(n, $1::int - (SUM(n) OVER w - n)) AS take
     FROM wanted
-    WINDOW w AS (ORDER BY tenant_rank, oldest_due, endpoint_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    WINDOW w AS (ORDER BY tenant_rank, tenant_busy, oldest_due, endpoint_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 ),
 due AS (
     SELECT c.id FROM alloc a
@@ -395,12 +404,13 @@ A second query loads the claimed attempts' event bytes and endpoint config (URL,
 > - 8 workers contending for 10k attempts made no duplicate claims.
 > - A healthy endpoint's row was claimed in the first round whether the backlogged endpoint was ready, at capacity, half-open, breaker-open or paused.
 >
-> Three details in the query matter for performance; don't simplify them away:
+> Four details in the query matter for performance; don't simplify them away:
+> - **`in_flight` is counted once.** With a subquery per endpoint, statistics gathered at an idle moment made the planner read every in-flight row again for each endpoint: 75 ms against 14 ms, with 1,000 endpoints and 256 attempts in flight.
 > - **`wanted` counts the due rows.** Allocating by free capacity alone hands most of the batch to endpoints with one due row: 500 endpoints with one event each drained at 4 per round instead of 32.
 > - **`ORDER BY` inside `wanted`** makes the planner use `idx_attempts_endpoint_due` instead of scanning the table.
 > - **`a.id = ANY (ARRAY(…))`** instead of `UPDATE … FROM due`, which was planned as a sequential scan of `delivery_attempts` (39 ms against 0.7 ms).
 
-**Cost and upgrade path.** Every round does one index seek and one in-flight count per endpoint with queued work. At 10k such endpoints that took about 140 ms on a developer machine, and the claim-duration histogram (§8) shows it. If it becomes the bottleneck, add a denormalised `endpoints.next_due_at` kept up to date on every attempt write, so `queued` becomes an index range scan on `endpoints`. That isn't in v1, because every attempt write path would then have to maintain it correctly.
+**Cost and upgrade path.** Every round does one index seek per endpoint with queued work, and reads the in-flight rows once. At 10k such endpoints that took roughly 200 ms on a developer machine, and the claim-duration histogram (§8) shows it. If it becomes the bottleneck, add a denormalised `endpoints.next_due_at` kept up to date on every attempt write, so `queued` becomes an index range scan on `endpoints`. That isn't in v1, because every attempt write path would then have to maintain it correctly.
 
 **`max_concurrency` is at most 64,** checked when an endpoint is created or updated. Without a limit, one slow endpoint could take all of a worker's 256 slots and block every other tenant. At 64 it can use at most a quarter of them.
 
@@ -562,7 +572,7 @@ On `SIGTERM` / `SIGINT`:
    WHERE id = $1 AND status = 'in_flight' AND lease_seq = $2;   -- lease_seq stays as is
    ```
 3. Requests already on the wire **are allowed to finish**. Their context comes from a separate `hardStop` context, not `ctx`. Aborting mid-request is the worst choice: the receiver may already have processed the event, the worker records a failure, and a duplicate is guaranteed.
-4. `wg.Wait()` runs for up to `ShutdownGrace` [20s, kept under Kubernetes' default 30s termination grace]. When that expires, `hardStop` is cancelled. Requests that are still running abort and record a failure, and anything left over is collected by the sweeper.
+4. `wg.Wait()` runs for up to `ShutdownGrace` [20s, counted from the signal. With the 6s left for recording aborted requests, the worker exits within 26s, under Kubernetes' default 30s termination grace]. When that expires, `hardStop` is cancelled. Requests that are still running abort and record a failure, and anything left over is collected by the sweeper.
 
 ### 5.8 Lease sweeper (every 15s, on every worker, idempotent)
 ```sql
@@ -580,18 +590,26 @@ WHERE id IN (
 
 -- Queue of an auto-disabled endpoint: whatever the auto-disable transaction left behind
 -- (§5.6), plus attempts that landed in 'retrying' afterwards. Dead-letter them.
+WITH disabled AS (
+    SELECT e.id FROM endpoints e
+    WHERE e.auto_disabled_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM delivery_attempts q
+                  WHERE q.endpoint_id = e.id AND q.status IN ('pending', 'retrying'))
+    FOR SHARE OF e SKIP LOCKED
+)
 UPDATE delivery_attempts
 SET status = 'dead_letter', last_error = 'endpoint auto-disabled', updated_at = NOW()
 WHERE id = ANY (ARRAY(
     SELECT a.id
-    FROM endpoints e
+    FROM disabled e
     JOIN delivery_attempts a ON a.endpoint_id = e.id
-    WHERE e.auto_disabled_at IS NOT NULL
-      AND a.status IN ('pending', 'retrying')
+    WHERE a.status IN ('pending', 'retrying')
     LIMIT 5000
     FOR UPDATE OF a SKIP LOCKED));
 ```
 Each statement repeats while it returns a full batch, at most 20 times per sweep. `SKIP LOCKED` keeps sweepers on different workers from deadlocking on the same rows.
+
+The second statement share-locks the endpoints it drains. An `/enable` therefore waits for a sweep that is already running, and the replay that follows sees everything the sweep dead-lettered. Without the lock, the sweep could dead-letter up to 5,000 attempts just after the replay had looked for them, on an endpoint that is active again.
 
 ### 5.9 Replay
 ```sql
@@ -608,11 +626,11 @@ WHERE id = ANY (ARRAY(
     LIMIT 5000
     FOR UPDATE SKIP LOCKED));
 ```
-- **Batches.** Bulk replay repeats the statement until a batch comes back short, with one transaction per batch, so a large DLQ never holds the endpoint row for long. The `$4` cutoff stops the loop from picking up attempts that were replayed, failed and dead-lettered again meanwhile. An interrupted replay is safe to repeat.
-- **Locking.** Each transaction first locks the endpoint row with `FOR NO KEY UPDATE` and then touches attempts. `FOR UPDATE` would block ingest, because fan-out's foreign-key check takes `FOR KEY SHARE` on the endpoint. Single replay locks the endpoint the same way, then runs one plain `UPDATE … WHERE id = $1 AND status = 'dead_letter'`; no row updated means `not_dead_letter`. It must never lock the attempt with `SELECT … FOR UPDATE`: recording a result locks the attempt and then the endpoint, so the two would deadlock.
+- **Batches.** Bulk replay repeats the statement until a batch comes back short, with one transaction per batch, so a large DLQ never becomes one huge transaction. The `$4` cutoff stops the loop from picking up attempts that were replayed, failed and dead-lettered again meanwhile. An interrupted replay is safe to repeat.
+- **Locking.** A replay reads the endpoint but never locks it. Recording a failure needs the endpoint row, and it waits while holding a pool connection. A replay that kept that row locked for a whole batch would let one broken endpoint use up the worker's connections and stall every tenant. Nothing needs that lock: if the endpoint is auto-disabled while a batch runs, the sweeper dead-letters those attempts again (§5.8). Bulk replays of one endpoint do take turns, through `pg_advisory_xact_lock`, which nothing else uses. Otherwise a repeated replay would skip the rows that an unfinished batch holds and report success, and those rows would stay dead letters if that batch rolled back. Single replay runs one plain `UPDATE … WHERE id = $1 AND status = 'dead_letter'`; no row updated means `not_dead_letter`. It must never lock the attempt with `SELECT … FOR UPDATE`: the replay would then wait for a result that is being recorded, instead of answering at once.
 - **Refusals.** A soft-deleted endpoint gives `404`. An auto-disabled endpoint gives `409 endpoint_disabled` (checked before `not_dead_letter`), because the sweeper would dead-letter the attempts again (§5.8); use `/enable` with `replay`. A manually paused endpoint is allowed, and its attempts wait for the resume.
-- **Pacing.** None is needed: the claim budget and token bucket already throttle delivery to the endpoint.
-- **Enable.** `POST /v1/endpoints/{id}/enable` sets `is_active = TRUE` and clears `auto_disabled_at`, `disabled_reason` and the breaker state in one transaction. With `{"replay": true}` it then runs the bulk replay. Both parts are idempotent.
+- **Pacing.** None is needed: the claim budget and token bucket already throttle delivery to the endpoint. The replay requests themselves aren't limited yet. Each running or waiting bulk replay holds one of the API's database connections, so many at once delay other API requests: 8 concurrent replays over 100k dead letters on a 4-connection pool delayed an unrelated query by up to about a second. Delivery isn't affected, because workers have their own pool. Limiting concurrent bulk replays belongs with the API rate limits (§7, M4).
+- **Enable.** `POST /v1/endpoints/{id}/enable` sets `is_active = TRUE` and clears `auto_disabled_at`, `disabled_reason` and the breaker state in one transaction. With `{"replay": true}` it then runs the bulk replay, which also requires the `attempts:replay` scope, checked before anything is written (§7). Both parts are idempotent.
 - After any replay or enable, the workers are notified (§5.1).
 
 ### 5.10 Worker registry & endpoint purge
@@ -627,7 +645,7 @@ WHERE id = ANY (ARRAY(
 - API key format: `ch_<prefix>_<secret>`. The prefix is 8 lowercase hex chars (4 random bytes). The secret is 32 random bytes encoded as base62 (alphabet `0-9a-zA-Z`), left-padded with `0` to a fixed 43 chars. `key_hash` is the SHA-256 of that 43-char secret string. Look the key up by prefix, then compare `sha256(secret)` with `subtle.ConstantTimeCompare`. Update `last_used_at` at most once a minute.
 - Scopes are checked per route. Revoked keys are rejected. The API never returns a key's secret again after it is created.
 - **Dashboard:** log in with an API key that has the `dashboard` scope. That scope is never granted by default, so an ingest-only key can't open the UI. Logging in sets an HMAC-signed session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, 12h). Every POST carries a CSRF token (double-submit). Templates escape output through `html/template`.
-- Rate limit on ingestion: a per-tenant token bucket at the API (default 500 rps), returning `429` with `Retry-After`. It is enforced per API process, so N replicas allow N× the rate. That's acceptable because it protects against abuse rather than being a contract, and the compose setup runs a single API.
+- Rate limit on ingestion: a per-tenant token bucket at the API (default 500 rps), returning `429` with `Retry-After`. It is enforced per API process, so N replicas allow N× the rate. That's acceptable because it protects against abuse rather than being a contract, and the compose setup runs a single API. M4 should also limit concurrent bulk replays per tenant (§5.9).
 
 ### 6.2 SSRF protection
 **At registration** (fast feedback, not trusted on its own): the scheme must be `https` (`http` allowed only when `CAPTAINHOOK_ALLOW_HTTP=true`), there must be no userinfo, an IP-literal host must pass the policy, and the hostname must resolve with **every** resolved address passing the policy.
@@ -690,7 +708,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 | `GET /v1/events/{id}` | The event and its attempts across endpoints (shape below). A malformed ID returns `400`; an unknown ID or another tenant's event returns `404`. |
 | `POST /v1/endpoints` · `GET /v1/endpoints` · `GET/PATCH/DELETE /v1/endpoints/{id}` | Endpoint CRUD. The secret is returned on create only. `max_concurrency` is 1–64 (§5.2). `PATCH is_active` pauses or resumes; resuming an auto-disabled endpoint behaves like `/enable`. `DELETE` is a soft delete that is purged in the background (§5.10). |
 | `POST /v1/endpoints/{id}/rotate-secret` | Secret rotation (§6.3). |
-| `POST /v1/endpoints/{id}/enable` | Activate the endpoint and clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters. `200 {"id","is_active":true,"replayed":n}`. |
+| `POST /v1/endpoints/{id}/enable` | Activate the endpoint and clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters, and then the key needs `attempts:replay` as well. `200 {"id","is_active":true,"replayed":n}`. |
 | `POST /v1/endpoints/{id}/test` | Send a `captainhook.ping` event to this endpoint only. |
 | `GET /v1/attempts?status=&endpoint_id=` | List or filter attempts (for example the DLQ). |
 | `GET /v1/attempts/{id}/logs` | Every execution with headers, status, snippet and timing. |
@@ -698,7 +716,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 | `POST /v1/endpoints/{id}/replay` | Bulk replay of an endpoint's DLQ (`{"since": "<RFC 3339>"}` optional, compared with the attempt's `created_at`). `200 {"replayed": n}`, or `409 endpoint_disabled`. |
 | `GET /healthz` · `GET /readyz` · `GET /metrics` | Liveness, readiness (database ping), Prometheus. |
 
-**Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes.
+**Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes. `/enable` with `{"replay": true}` needs **both** `endpoints:manage` and `attempts:replay`: a key without replay rights gets `403 forbidden` and nothing changes, so managing endpoints never implies replaying.
 
 **`GET /v1/events/{id}` response.** `payload` is the exact envelope sent on the wire. Attempts are ordered by creation time. Nullable fields are `null` when unset.
 ```json
@@ -748,13 +766,14 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 - **Integration** (testcontainers-go, a real Postgres per package; needs Docker. `CAPTAINHOOK_SKIP_INTEGRATION=1` skips them locally, and CI never sets it):
   - The claim query respects per-endpoint budget, half-open single-probe, and disabled endpoints.
   - **No head-of-line blocking:** one endpoint holds 100k due rows that are older than everything else (separately: at capacity, breaker open, manually paused). A healthy endpoint's single newer row is still claimed in the first round.
-  - **Tenant round-robin:** tenant A has 50 endpoints with work and tenant B has 1, with a batch smaller than A's total. B's endpoint is in the first batch.
+  - **Tenant round-robin:** tenant A has 50 endpoints with work and tenant B has 1, with a batch smaller than A's total. B's endpoint is in the first batch. When slots free up one at a time, the tenant with fewer attempts in flight gets the next one.
   - **No duplicate claims:** 8 workers × 10k attempts, and every claim has a unique `(attempt id, lease_seq)`.
   - Fencing: a stale worker's write after the sweep is rejected and logged as `lease_lost`, including when the *same* worker re-claimed the attempt.
   - Sweeper: an expired lease becomes `retrying`, or `dead_letter` once retries are exhausted.
   - Shutdown: unstarted claims are released with `attempt_count` restored (`lease_seq` not), and in-flight requests finish.
   - Breaker opens, goes half-open and closes. Stragglers that land after the trip don't extend the open period. Open periods grow per trip.
-  - Auto-disable dead-letters the endpoint's queue, the sweeper catches stragglers, and `/enable` with `replay` restores the queue.
+  - Auto-disable dead-letters the endpoint's queue, the sweeper catches stragglers, and `/enable` with `replay` restores the queue, even while a sweep is running.
+  - A bulk replay blocks neither result recording nor fan-out.
   - Rate split: with 3 registered workers each limiter runs at ⅓ of `rate_limit_rps`, and it re-balances when a worker's heartbeat lapses.
   - Idempotent ingest and fan-out. Reusing a key with a different body returns `409`.
   - Soft delete: in-flight attempts still record, and the purge removes everything in batches.
@@ -776,7 +795,7 @@ The receiver takes failure profiles per endpoint path (`latency`, `fail_rate`, `
 - **Toolchain:** Go 1.26+ (`go 1.26` in `go.mod`, module `github.com/fcalves233/captain_hook`), PostgreSQL 18+, Docker with Compose, GNU make (on Windows, install it or run the targets from Git Bash).
 - **Dependencies:** `jackc/pgx/v5`, `golang.org/x/time/rate`, `google/uuid` (app-side UUIDv7 for event ids), `pressly/goose/v3` (embedded migrations), `prometheus/client_golang`, `testcontainers/testcontainers-go` (tests only), htmx (vendored static file). Routing uses only the standard library, and there is no ORM: the SQL in this document *is* the data layer.
 - **`docker compose up`** starts Postgres, a one-shot `hookctl migrate up` that the other services wait for, the API with the dashboard, two workers, the receiver, Prometheus and Grafana. `make seed` runs `hookctl seed`, which creates a demo tenant, an API key (with the `dashboard` scope) and an endpoint pointing at the receiver. `hookctl` prints its results as `key=value` lines on stdout, so scripts can parse them. `make loadtest` runs scenario 3.
-- **CI** (GitHub Actions): `golangci-lint`, `go vet`, `go test -race` with testcontainers, image build.
+- **CI** (GitHub Actions): `golangci-lint`, `go vet`, `go test -race` with testcontainers, and `make smoke`, which builds the image and checks the compose stack end to end (migrate, seed, deliver, replay, graceful stop).
 - **Config:** environment variables prefixed `CAPTAINHOOK_`, validated at startup (§5.4). Worker defaults: claim batch 32, at most 256 deliveries in flight per worker, poll tick 1s.
 
 ---
@@ -802,7 +821,7 @@ The benchmarks (M4) come before the dashboard (M5) on purpose. The published num
 - **PostgreSQL as the queue, not Kafka / Redis / SQS.** Ingestion and fan-out commit atomically with no outbox and no dual-write problem, and there is a single dependency to run. `SKIP LOCKED` comfortably handles thousands of deliveries per second, which is more than most webhook workloads need. Moving to a dedicated broker would make sense when the claim query's p99 or write amplification on `delivery_attempts` becomes the bottleneck, and the metrics in §8 show when that happens. The two known costs of this choice are handled explicitly. Write amplification gets aggressive autovacuum and a dead-tuple metric. NOTIFY's commit-time global lock is avoided by notifying after commit, coalesced, from one connection per API process.
 - **Fairness in SQL, not only in memory.** In-memory semaphores alone can't stop a batch from filling up with one endpoint's work. Enforcing the budget at claim time also makes `max_concurrency` a cross-replica limit.
 - **Endpoints first, rows second.** A global "oldest due rows" scan is simpler, but one backlogged or blocked endpoint can starve everyone behind it. The skip-scan costs one index seek per endpoint with queued work and needs no extra state. A denormalised `next_due_at` is the upgrade path if that cost ever shows up in the claim-duration histogram.
-- **Round-robin by tenant, not by endpoint.** Fairness per endpoint alone would give a tenant with 500 endpoints 500 times the share. Interleaving by tenant rank keeps "tenant isolation" true without a separate tenant-level limit to configure.
+- **Round-robin by tenant, not by endpoint.** Fairness per endpoint alone would give a tenant with 500 endpoints 500 times the share. Interleaving by tenant rank keeps "tenant isolation" true without a separate tenant-level limit to configure. Ties go to the tenant with the fewest attempts in flight, so the share also holds when slots free up one at a time.
 - **Limits are global and soft.** `max_concurrency` (counted in the database) and `rate_limit_rps` (split across live workers) are both approximate across replicas and exact within a process. Exact global limits would need a lock or a counter write per delivery on the endpoint row, which is the hottest row in the system.
 - **Bounded, recoverable retries.** Auto-disable dead-letters the endpoint's queue instead of keeping it indefinitely. Storage and the retry window stay bounded, and nothing is lost, because `/enable` with `replay` restores it.
 - **At-least-once with a stable `webhook-id`,** rather than chasing exactly-once, which no HTTP delivery system can promise.

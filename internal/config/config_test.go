@@ -38,6 +38,8 @@ func TestLoadWorkerDefaults(t *testing.T) {
 		BatchSize: 32, MaxInFlight: 256,
 		PollInterval: time.Second, LeaseTTL: 30 * time.Second, MaxQueueWait: 5 * time.Second,
 		RequestTimeout: 10 * time.Second, RecordTimeout: 5 * time.Second, ShutdownGrace: 20 * time.Second,
+		SweepInterval: 15 * time.Second, HeartbeatInterval: 10 * time.Second,
+		BreakerThreshold: 10, AutoDisableAfter: 120 * time.Hour,
 	}
 	if c != want {
 		t.Fatalf("got %+v\nwant %+v", c, want)
@@ -47,12 +49,14 @@ func TestLoadWorkerDefaults(t *testing.T) {
 func TestLoadWorkerParses(t *testing.T) {
 	c, err := LoadWorker(env(with(workerBase,
 		"LOG_LEVEL", "debug", "BATCH_SIZE", "8", "MAX_IN_FLIGHT", "16", "POLL_INTERVAL", "50ms",
-		"LEASE_TTL", "1m", "ACTIVE_KEY", "3", "KEYS", "1:a,3:b")))
+		"LEASE_TTL", "1m", "ACTIVE_KEY", "3", "KEYS", "1:a,3:b",
+		"SWEEP_INTERVAL", "500ms", "HEARTBEAT_INTERVAL", "1s", "BREAKER_THRESHOLD", "3", "AUTO_DISABLE_AFTER", "2h")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.LogLevel != slog.LevelDebug || c.BatchSize != 8 || c.MaxInFlight != 16 ||
-		c.PollInterval != 50*time.Millisecond || c.LeaseTTL != time.Minute || c.ActiveKey != 3 {
+		c.PollInterval != 50*time.Millisecond || c.LeaseTTL != time.Minute || c.ActiveKey != 3 ||
+		c.SweepInterval != 500*time.Millisecond || c.HeartbeatInterval != time.Second || c.BreakerThreshold != 3 || c.AutoDisableAfter != 2*time.Hour {
 		t.Fatalf("unexpected %+v", c)
 	}
 }
@@ -83,6 +87,10 @@ func TestLoadWorkerErrors(t *testing.T) {
 		{"bad level", with(workerBase, "LOG_LEVEL", "loud"), `CAPTAINHOOK_LOG_LEVEL: invalid log level "loud"`},
 		{"bad active key", with(workerBase, "ACTIVE_KEY", "one"), `CAPTAINHOOK_ACTIVE_KEY: invalid integer "one"`},
 		{"invariant equality", with(workerBase, "LEASE_TTL", "20s"), "lease timing invariant violated"},
+		{"invariant equality with both record phases", with(workerBase, "LEASE_TTL", "25s"), "lease timing invariant violated"},
+		{"heartbeat too slow", with(workerBase, "HEARTBEAT_INTERVAL", "15s"), "CAPTAINHOOK_HEARTBEAT_INTERVAL: must be < 15s"},
+		{"zero breaker threshold", with(workerBase, "BREAKER_THRESHOLD", "0"), "CAPTAINHOOK_BREAKER_THRESHOLD: must be > 0"},
+		{"zero sweep interval", with(workerBase, "SWEEP_INTERVAL", "0s"), "CAPTAINHOOK_SWEEP_INTERVAL: must be > 0"},
 		{"invariant violation", with(workerBase, "REQUEST_TIMEOUT", "25s"), "lease timing invariant violated"},
 	}
 	for _, tt := range tests {
@@ -101,20 +109,32 @@ func TestInvariant(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("defaults rejected: %v", err)
 	}
-	c.LeaseTTL = 20 * time.Second
+	c.LeaseTTL = 25 * time.Second
 	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
 		t.Fatalf("equality accepted: %v", err)
+	}
+	c.LeaseTTL = 26 * time.Second
+	if err := c.Validate(); err != nil {
+		t.Fatalf("26s rejected: %v", err)
+	}
+	c.LeaseTTL = 20 * time.Second
+	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
+		t.Fatalf("20s accepted: %v", err)
 	}
 	c.LeaseTTL = 10 * time.Second
 	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
 		t.Fatalf("violation accepted: %v", err)
 	}
-	// LoadJobs runs under RecordTimeout before the request: 10+10+10 = 30.
+	// Claim + load runs under RecordTimeout before the queue wait: 10+1+10+10 = 31.
 	c = Worker{MaxQueueWait: time.Second, RequestTimeout: 10 * time.Second, RecordTimeout: 10 * time.Second, LeaseTTL: 22 * time.Second}
 	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
 		t.Fatalf("LoadJobs phase not counted: %v", err)
 	}
 	c.LeaseTTL = 31 * time.Second
+	if err := c.Validate(); !errors.Is(err, ErrLeaseInvariant) {
+		t.Fatalf("equality accepted: %v", err)
+	}
+	c.LeaseTTL = 32 * time.Second
 	if err := c.Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}

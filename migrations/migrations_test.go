@@ -65,3 +65,11 @@ func TestUpDownUp(t *testing.T) {
 		t.Fatal("tenants missing after second Up")
 	}
 }
+
+// The services share one database URL, so migrations accept pool settings too.
+func TestPoolSettingsInURL(t *testing.T) {
+	var buf bytes.Buffer
+	if err := migrations.Status(t.Context(), pgtest.DSN(t)+"&pool_max_conns=16", &buf); err != nil {
+		t.Fatal(err)
+	}
+}

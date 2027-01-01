@@ -23,6 +23,10 @@ const (
 	defaultConcurrency = 8
 )
 
+// MaxConcurrency is the highest max_concurrency an endpoint may have: a quarter
+// of a default worker's slots, so one slow endpoint can't block the queue (SPEC §5.2).
+const MaxConcurrency = 64
+
 // EventTypeRE is the event type rule shared with ingest.
 var EventTypeRE = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 
@@ -87,6 +91,9 @@ func Create(ctx context.Context, st *store.Store, kr *secrets.Keyring, p Params,
 	}
 	if p.RPS < 0 || p.Concurrency < 0 {
 		return uuid.Nil, "", fmt.Errorf("%w: rps and concurrency must be positive", ErrInvalid)
+	}
+	if p.Concurrency > MaxConcurrency {
+		return uuid.Nil, "", fmt.Errorf("%w: concurrency must be at most %d", ErrInvalid, MaxConcurrency)
 	}
 	if p.RPS == 0 {
 		p.RPS = defaultRPS

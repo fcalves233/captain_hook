@@ -16,7 +16,7 @@ ifeq ($(OS),Windows_NT)
 TEST_ENV := DOCKER_HOST="$${DOCKER_HOST:-npipe:////./pipe/docker_engine}"
 endif
 
-.PHONY: build test test-unit test-docker lint fmt up down logs seed
+.PHONY: build test test-unit test-docker lint fmt up down logs seed smoke
 build:
 	go build ./...
 test:
@@ -37,3 +37,5 @@ logs:
 	$(COMPOSE) logs -f
 seed:
 	$(COMPOSE) run --rm hookctl seed --receiver-url http://receiver:9000/demo
+smoke:
+	sh deploy/smoke.sh

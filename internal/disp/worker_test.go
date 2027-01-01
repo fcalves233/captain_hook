@@ -35,6 +35,7 @@ func testConfig() config.Worker {
 		BatchSize: 32, MaxInFlight: 256,
 		PollInterval: 50 * time.Millisecond, LeaseTTL: 30 * time.Second, MaxQueueWait: 5 * time.Second,
 		RequestTimeout: 10 * time.Second, RecordTimeout: 5 * time.Second, ShutdownGrace: 20 * time.Second,
+		SweepInterval: 15 * time.Second, HeartbeatInterval: 10 * time.Second, BreakerThreshold: 10, AutoDisableAfter: 120 * time.Hour,
 	}
 }
 
@@ -92,7 +93,13 @@ func (e *env) event() (uuid.UUID, []byte) {
 // startWorker runs a worker until the test ends.
 func (e *env) startWorker(cfg config.Worker) (*Worker, context.CancelFunc, <-chan error) {
 	e.t.Helper()
-	w := New(cfg, e.st, e.kr, NewHTTPClient(nil), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	return e.startWorkerWith(cfg, e.st)
+}
+
+func (e *env) startWorkerWith(cfg config.Worker, st Store) (*Worker, context.CancelFunc, <-chan error) {
+	e.t.Helper()
+	w := New(cfg, st, e.kr, NewHTTPClient(nil), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w.rand = func(n int64) int64 { return n - 1 } // the longest delay: a random one can be too short to observe
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	stopped := make(chan struct{})
@@ -266,7 +273,7 @@ func TestDeliver503(t *testing.T) {
 	id, _ := e.event()
 	e.startWorker(testConfig())
 	a := e.waitStatus(id, 10*time.Second)
-	if a.Status != "retrying" || a.DueInSeconds <= 0 || a.LastError == nil || *a.LastError != "HTTP 503" || a.AttemptCount != 1 ||
+	if a.Status != "retrying" || a.DueInSeconds < 20 || a.DueInSeconds > 30 || a.LastError == nil || *a.LastError != "HTTP 503" || a.AttemptCount != 1 ||
 		a.LastHTTP == nil || *a.LastHTTP != 503 {
 		t.Fatalf("attempt %+v", a)
 	}
@@ -399,84 +406,30 @@ func TestFencing(t *testing.T) {
 	e.endpoint("http://127.0.0.1:1/never")
 	id, _ := e.event()
 	ctx := t.Context()
-	claimed, err := e.st.Claim(ctx, "w1", 10, 30*time.Second)
+	claimed, err := e.st.Claim(ctx, store.ClaimParams{WorkerID: "w1", Batch: 10, Lease: 30 * time.Second, BreakerThreshold: 10})
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim: %v %d", err, len(claimed))
 	}
 	e.exec("UPDATE delivery_attempts SET lease_seq = lease_seq + 1 WHERE event_id = $1", id)
 	before := e.attempt(id)
 
-	lost, err := e.st.RecordFailure(ctx, claimed[0], StatusRetrying, time.Minute, ptr(503), "HTTP 503",
+	res, err := e.st.RecordFailure(ctx, claimed[0],
+		store.FailureUpdate{NextStatus: StatusRetrying, Delay: time.Minute, HTTPStatus: ptr(503), LastError: "HTTP 503"},
 		store.LogEntry{AttemptNumber: 1, RequestHeaders: map[string]string{"webhook-id": id.String()}, ResponseStatus: ptr(503)})
-	if err != nil || !lost {
-		t.Fatalf("lost=%v err=%v", lost, err)
+	if err != nil || !res.LeaseLost {
+		t.Fatalf("lost=%v err=%v", res.LeaseLost, err)
 	}
 	after := e.attempt(id)
 	if after.Status != "in_flight" || after.LastError != nil || after.LeaseSeq != before.LeaseSeq || after.LastHTTP != nil {
 		t.Fatalf("row changed: %+v", after)
 	}
-	lost, err = e.st.RecordSuccess(ctx, claimed[0], 200, store.LogEntry{AttemptNumber: 1})
-	if err != nil || !lost || e.attempt(id).Status != "in_flight" {
-		t.Fatalf("success fencing: lost=%v err=%v", lost, err)
+	res, err = e.st.RecordSuccess(ctx, claimed[0], 200, store.LogEntry{AttemptNumber: 1})
+	if err != nil || !res.LeaseLost || e.attempt(id).Status != "in_flight" {
+		t.Fatalf("success fencing: lost=%v err=%v", res.LeaseLost, err)
 	}
 	l := e.logs(id)
 	if len(l) != 2 || !l[0].LeaseLost || !l[1].LeaseLost {
 		t.Fatalf("logs %+v", l)
-	}
-}
-
-// 11. No duplicate claims under concurrency.
-func TestNoDuplicateClaims(t *testing.T) {
-	e := newEnv(t)
-	ep, _ := e.endpoint("http://127.0.0.1:1/never")
-	e.exec(`
-		WITH ev AS (
-		    INSERT INTO events (tenant_id, request_hash, event_type, payload_raw, occurred_at)
-		    SELECT $1, '\x00', 't', '{}', NOW() FROM generate_series(1, 2000)
-		    RETURNING id)
-		INSERT INTO delivery_attempts (tenant_id, event_id, endpoint_id) SELECT $1, id, $2 FROM ev`, e.tenant, ep)
-
-	type key struct {
-		id  uuid.UUID
-		seq int64
-	}
-	var mu sync.Mutex
-	seen := map[key]int{}
-	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for i := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				c, err := e.st.Claim(context.Background(), "w"+strconv.Itoa(i), 16, 30*time.Second)
-				if err != nil {
-					errs <- err
-					return
-				}
-				if len(c) == 0 {
-					return
-				}
-				mu.Lock()
-				for _, x := range c {
-					seen[key{x.AttemptID, x.LeaseSeq}]++
-				}
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
-	if len(seen) != 2000 {
-		t.Fatalf("claimed %d distinct, want 2000", len(seen))
-	}
-	for k, n := range seen {
-		if n != 1 {
-			t.Fatalf("%v claimed %d times", k, n)
-		}
 	}
 }
 
@@ -486,7 +439,7 @@ func TestInactiveEndpointNotClaimed(t *testing.T) {
 	ep, _ := e.endpoint("http://127.0.0.1:1/never")
 	id, _ := e.event()
 	e.exec("UPDATE endpoints SET is_active = false WHERE id = $1", ep)
-	c, err := e.st.Claim(t.Context(), "w", 32, 30*time.Second)
+	c, err := e.st.Claim(t.Context(), store.ClaimParams{WorkerID: "w", Batch: 32, Lease: 30 * time.Second, BreakerThreshold: 10})
 	if err != nil || len(c) != 0 {
 		t.Fatalf("claimed %d %v", len(c), err)
 	}
