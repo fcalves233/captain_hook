@@ -140,3 +140,42 @@ func (d *db) ep(id uuid.UUID) endpointRow {
 	}
 	return e
 }
+
+type attemptRow struct {
+	Status    string
+	Count     int
+	LeaseSeq  int64
+	DueIn     float64 // seconds until next_attempt_at
+	LastError *string
+	Locked    bool
+	UpdatedAt time.Time
+}
+
+func (d *db) attempt(id uuid.UUID) attemptRow {
+	d.t.Helper()
+	var a attemptRow
+	err := d.st.Pool.QueryRow(d.t.Context(), `
+		SELECT status, attempt_count, lease_seq, EXTRACT(EPOCH FROM next_attempt_at - NOW())::float8, last_error,
+		       locked_by IS NOT NULL OR locked_until IS NOT NULL, updated_at
+		FROM delivery_attempts WHERE id = $1`, id).
+		Scan(&a.Status, &a.Count, &a.LeaseSeq, &a.DueIn, &a.LastError, &a.Locked, &a.UpdatedAt)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return a
+}
+
+func (d *db) expire(id uuid.UUID) {
+	d.t.Helper()
+	d.exec("UPDATE delivery_attempts SET locked_until = NOW() - interval '1 second' WHERE id = $1", id)
+}
+
+// claimOne claims a batch and expects exactly one attempt in it.
+func (d *db) claimOne() Claimed {
+	d.t.Helper()
+	c := d.claim(32, nil)
+	if len(c) != 1 {
+		d.t.Fatalf("claimed %d, want 1", len(c))
+	}
+	return c[0]
+}
