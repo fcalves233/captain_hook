@@ -1,6 +1,6 @@
 # M2 Implementation Plan
 
-> **Status: agreed, ready to execute.** This plan is written for an implementing agent or person working without a human in the loop. [SPEC.md](../SPEC.md) is the source of truth for *what* the system is, and it already contains every M2 decision and the final SQL. This file is the build order, plus the details the spec leaves open. Decisions are in §8. [plan-m1.md](plan-m1.md) is history: read its §10 log if M1 code surprises you.
+> **Status: implemented** (see the log in §9). This plan is written for an implementing agent or person working without a human in the loop. [SPEC.md](../SPEC.md) is the source of truth for *what* the system is, and it already contains every M2 decision and the final SQL. This file is the build order, plus the details the spec leaves open. Decisions are in §8. [plan-m1.md](plan-m1.md) is history: read its §10 log if M1 code surprises you.
 
 ---
 
@@ -451,3 +451,15 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 *Append one line per decision this plan didn't specify, and per conflict found between this plan and SPEC.md: `Step N: <what> — <why>`.*
 
 - Before Step 1: `/enable` with `{"replay": true}` also requires `attempts:replay` (D19) — project owner's decision; SPEC §5.9 and §7 updated.
+- Step 2: the claim lives in its own `store/claim.go`, and result recording later in `store/record.go` — `attempts.go` would have mixed three unrelated jobs.
+- Step 2: `TestNoDuplicateClaims` stops a goroutine only when a claim is empty **and** all 10,000 are claimed — an empty batch can also mean that the other workers hold the locks.
+- Step 3: the 5,000-row batch sizes are bound as SQL parameters from one Go constant instead of literals — the "full batch" checks in Go must use the same number.
+- Step 5: `CancelAt` runs under the same lock as `ReserveN` — x/time doesn't give the whole token back if another reservation was made in between.
+- Step 5: the expected cap of 5 for a fresh entry is measured with nothing queued, because `Enqueue` counts its own job.
+- Step 6: a release after a failed `LoadJobs` doesn't wake the poller — with the database in trouble that would be a claim/release loop every 50 ms; the tick retries.
+- Step 6: claim errors are logged during a shutdown too — the claim no longer runs on the cancelled context, so such an error is a real one.
+- Step 7: the worker stops its listener with the other background goroutines, and closing the connection replaces an explicit `UNLISTEN`.
+- Step 8: if a bulk replay fails midway, `hookctl` exits 1 and says how many were replayed, and the API answers 500; finished batches stay replayed, and repeating the call is safe.
+- Step 9: the scope for `enable` with `replay` is checked after the body is parsed and before any query, so the 403 doesn't reveal whether the endpoint exists.
+- Step 9: `{"since": null}` and `{"replay": null}` count as the default; a body of `null` is not an object and gives 400.
+- Step 10: the worker is built with `-buildvcs=false` — git refuses a checkout owned by another user, which is what the `make test-docker` bind mount looks like.
