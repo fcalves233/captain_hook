@@ -126,10 +126,10 @@ Every transition out of `in_flight` made by a worker is **fenced**. The `UPDATE`
 ### Circuit breaker
 Per endpoint, defaults in brackets:
 - Every failed execution does `consecutive_failures += 1` and sets `failing_since` if it was empty. A success resets all breaker fields, written **only when there is something to reset**, so a healthy endpoint's row is never updated on the hot path.
-- **429 is backpressure, not failure.** It doesn't touch the breaker at all. Instead it halves that endpoint's local token-bucket rate (§5.3) and the attempt is retried no earlier than `Retry-After`.
-- **Open:** once `consecutive_failures >= threshold` [10] *and the breaker is not already open*, set `disabled_until = NOW() + min(1h, 30s · 2^breaker_trips)` and `breaker_trips += 1`. The backoff grows per **trip**, not per failure. Requests that were already in flight when it tripped (up to `max_concurrency` of them) still count as failures but don't extend the open period. They all finish within `RequestTimeout + RecordTimeout` (15s), which is shorter than the first 30s open period. No attempts are claimed while it is open, so **no retry budget is used**.
+- **429 is backpressure, not failure.** It doesn't touch the breaker at all. Instead it halves that endpoint's local token-bucket rate (§5.3) and the attempt is retried no earlier than `Retry-After`. Failures that aren't the endpoint's fault, and results whose lease was lost, don't touch it either (§5.6).
+- **Open:** once `consecutive_failures >= threshold` [10] *and the breaker is not already open*, set `disabled_until = NOW() + min(1h, 30s · 2^breaker_trips)` and `breaker_trips += 1`. The backoff grows per **trip**, not per failure. Requests that were already in flight when it tripped (up to `max_concurrency` of them) still count as failures but don't extend the open period. They all finish within the lease timing sum of §5.4 (25s), which is shorter than the first 30s open period. No attempts are claimed while it is open, so **no retry budget is used**.
 - **Half-open:** after `disabled_until` passes, the claim budget for that endpoint is **1** (a single probe). If the probe fails, the breaker re-opens with the next trip's longer period. If it succeeds, the breaker closes and `breaker_trips` resets.
-- **Auto-disable:** if `failing_since` is older than the auto-disable window [5 days], set `is_active = false`, `auto_disabled_at` and `disabled_reason`, and **dead-letter every outstanding (`pending`/`retrying`) attempt** for the endpoint in the same transaction. The sweeper repeats this for stragglers (§5.8). This bounds the retry window and lets retention reclaim the events. The dashboard shows the state. A tenant re-enables the endpoint through the API or dashboard and can choose to bulk-replay the dead letters at the same time.
+- **Auto-disable:** if `failing_since` is older than the auto-disable window [5 days] *and* `consecutive_failures >= threshold` (so a low-traffic endpoint isn't disabled after two failures a week apart), set `is_active = false`, `auto_disabled_at` and `disabled_reason`, and **dead-letter the outstanding (`pending`/`retrying`) attempts** for the endpoint: the first 5,000 in the same transaction, the rest and any stragglers by the sweeper (§5.8). This bounds the retry window and lets retention reclaim the events. The dashboard shows the state. A tenant re-enables the endpoint through the API or dashboard and can choose to bulk-replay the dead letters at the same time.
 - **Manual pause** (`PATCH is_active=false`) is different. It's the tenant's explicit choice, so queued attempts stay queued and resume on re-enable. Events with attempts still queued are skipped by retention.
 
 ---
@@ -316,135 +316,143 @@ Validation: `type` is 1–128 chars from `[a-zA-Z0-9._-]`, `data` is a JSON obje
 3. Workers only ever see committed work, because the notify happens after the commit. If the API dies between commit and notify, the worker's fallback tick [1s] picks the work up.
 
 ### 5.2 Fair claiming
-The poller wakes on `LISTEN captainhook_work` (one dedicated connection, coalesced) or on a fallback tick [1s]. It keeps claiming while full batches come back, so a backlog drains without waiting for ticks.
+The poller wakes on `LISTEN captainhook_work` (one dedicated connection, coalesced), when one of its own deliveries finishes (a slot became free), or on a fallback tick [1s]. It keeps claiming while full batches come back, so a backlog drains without waiting for ticks. The wake-up on finish matters because an endpoint at its concurrency budget returns a short batch, which ends the round: with ticks alone, an endpoint with `max_concurrency = 8` can't exceed 8 deliveries per second per worker. Rounds start at least 50 ms apart, or the length of the previous round if that is longer, so waking is never a busy loop.
 
 **Why not one global scan?** Taking the N oldest due rows and then filtering by endpoint budget blocks the whole queue behind one endpoint. A single endpoint with a 100k backlog, an open breaker or a manual pause fills the scan window with rows that can never be claimed, and other tenants' newer work never gets looked at. So the claim picks **endpoints first, rows second**:
 
 1. **`queued`** is a loose index scan (a recursive skip-scan) over `idx_attempts_endpoint_due`. It returns one row per endpoint with queued work, along with that endpoint's oldest `next_attempt_at`, which is the first index entry for it. Its cost grows with the number of *endpoints that have queued work*, not with the number of queued rows. A blocked endpoint costs one index seek per round, however big its backlog.
-2. **`ready`** keeps endpoints that have due work, are active, aren't open-breaker, and have free budget. The budget is their free concurrency *counted across all workers in the database*, or 1 when half-open.
-3. **`alloc`** orders the ready endpoints **round-robin by tenant**: every tenant's oldest endpoint first, then every tenant's second, and so on. It hands out the batch greedily in that order, so each endpoint gets `take = min(free, batch left)`.
+2. **`ready`** keeps endpoints that have due work, are active, aren't open-breaker, and have free budget. The budget is their free concurrency *counted across all workers in the database*, or 1 when half-open. It is further limited by this worker's claim cap for the endpoint, if there is one (§5.3).
+3. **`ranked`**, **`wanted`** and **`alloc`** order the ready endpoints **round-robin by tenant**: every tenant's oldest endpoint first, then every tenant's second, and so on. They keep at most one batch worth of endpoints, count how many rows each really has due (up to its budget), and hand out the batch greedily in that order.
 4. **`due`** uses a per-endpoint `LATERAL` to claim up to `take` of that endpoint's oldest due rows with `FOR UPDATE SKIP LOCKED`. Under the row lock the `WHERE` is re-checked against the latest row version.
+
+Parameters: `$1` batch size, `$2` worker id, `$3` lease seconds, `$4` breaker threshold, `$5`/`$6` the claim caps (endpoint ids and limits, usually empty).
 
 ```sql
 WITH RECURSIVE queued AS (
-    (SELECT endpoint_id, next_attempt_at
-     FROM delivery_attempts
+    (SELECT endpoint_id, next_attempt_at FROM delivery_attempts
      WHERE status IN ('pending', 'retrying')
-     ORDER BY endpoint_id, next_attempt_at
-     LIMIT 1)
+     ORDER BY endpoint_id, next_attempt_at LIMIT 1)
     UNION ALL
     SELECT n.endpoint_id, n.next_attempt_at
     FROM queued q
     CROSS JOIN LATERAL (
-        SELECT endpoint_id, next_attempt_at
-        FROM delivery_attempts
+        SELECT endpoint_id, next_attempt_at FROM delivery_attempts
         WHERE status IN ('pending', 'retrying') AND endpoint_id > q.endpoint_id
-        ORDER BY endpoint_id, next_attempt_at
-        LIMIT 1) n
+        ORDER BY endpoint_id, next_attempt_at LIMIT 1) n
 ),
 ready AS (
     SELECT e.id AS endpoint_id, e.tenant_id, q.next_attempt_at AS oldest_due,
-           GREATEST(0,
-               CASE WHEN e.consecutive_failures >= $4 THEN 1     -- half-open: single probe
-                    ELSE e.max_concurrency END
-               - (SELECT count(*) FROM delivery_attempts f
-                  WHERE f.endpoint_id = e.id AND f.status = 'in_flight')
-           ) AS free
+           LEAST(CASE WHEN e.consecutive_failures >= $4::int THEN 1 ELSE e.max_concurrency END
+                 - (SELECT count(*) FROM delivery_attempts f
+                    WHERE f.endpoint_id = e.id AND f.status = 'in_flight'), c.cap) AS free
     FROM queued q
     JOIN endpoints e ON e.id = q.endpoint_id
-    WHERE q.next_attempt_at <= NOW()
-      AND e.is_active
+    LEFT JOIN unnest($5::uuid[], $6::int[]) AS c(endpoint_id, cap) ON c.endpoint_id = e.id
+    WHERE q.next_attempt_at <= NOW() AND e.is_active
       AND (e.disabled_until IS NULL OR e.disabled_until <= NOW())
 ),
+ranked AS (
+    SELECT r.*, ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY oldest_due, endpoint_id) AS tenant_rank
+    FROM ready r WHERE free > 0
+    ORDER BY tenant_rank, oldest_due, endpoint_id
+    LIMIT $1::int
+),
+wanted AS (
+    SELECT r.endpoint_id, r.tenant_rank, r.oldest_due, d.n
+    FROM ranked r
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS n FROM (
+            SELECT 1 FROM delivery_attempts d
+            WHERE d.endpoint_id = r.endpoint_id AND d.status IN ('pending', 'retrying') AND d.next_attempt_at <= NOW()
+            ORDER BY d.next_attempt_at, d.id
+            LIMIT LEAST(r.free, $1::int)) s) d
+),
 alloc AS (
-    SELECT endpoint_id,
-           LEAST(free, $1 - (SUM(free) OVER w - free)) AS take   -- $1 = batch size
-    FROM (SELECT r.*,
-                 ROW_NUMBER() OVER (PARTITION BY tenant_id
-                                    ORDER BY oldest_due, endpoint_id) AS tenant_rank
-          FROM ready r
-          WHERE free > 0) x
-    WINDOW w AS (ORDER BY tenant_rank, oldest_due, endpoint_id
-                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    SELECT endpoint_id, LEAST(n, $1::int - (SUM(n) OVER w - n)) AS take
+    FROM wanted
+    WINDOW w AS (ORDER BY tenant_rank, oldest_due, endpoint_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 ),
 due AS (
-    SELECT c.id
-    FROM alloc a
+    SELECT c.id FROM alloc a
     CROSS JOIN LATERAL (
-        SELECT d.id
-        FROM delivery_attempts d
-        WHERE d.endpoint_id = a.endpoint_id
-          AND d.status IN ('pending', 'retrying')
-          AND d.next_attempt_at <= NOW()
+        SELECT d.id FROM delivery_attempts d
+        WHERE d.endpoint_id = a.endpoint_id AND d.status IN ('pending', 'retrying') AND d.next_attempt_at <= NOW()
         ORDER BY d.next_attempt_at, d.id
         LIMIT a.take
         FOR UPDATE SKIP LOCKED) c
     WHERE a.take > 0
 )
 UPDATE delivery_attempts a
-SET status        = 'in_flight',
-    locked_by     = $2,
-    locked_until  = NOW() + make_interval(secs => $3),   -- DB clock only
-    attempt_count = a.attempt_count + 1,
-    lease_seq     = a.lease_seq + 1,
-    updated_at    = NOW()
-FROM due
-WHERE a.id = due.id
-RETURNING a.id, a.tenant_id, a.event_id, a.endpoint_id,
-          a.attempt_count, a.max_attempts, a.lease_seq;
+SET status = 'in_flight', locked_by = $2, locked_until = NOW() + make_interval(secs => $3),
+    attempt_count = a.attempt_count + 1, lease_seq = a.lease_seq + 1, updated_at = NOW()
+WHERE a.id = ANY (ARRAY(SELECT id FROM due))
+RETURNING a.id, a.tenant_id, a.event_id, a.endpoint_id, a.attempt_count, a.max_attempts, a.lease_seq;
 ```
 A second query loads the claimed attempts' event bytes and endpoint config (URL, decrypted secrets, limits) with `WHERE a.id = ANY($1)`.
 
-> **⚠ Unverified: confirm before building on this query (first task of M2).** The query relies on three PostgreSQL behaviours that are expected to work but have not yet been run:
-> 1. `LIMIT a.take` inside the `LATERAL` subquery refers to a column of the outer row, so it is re-evaluated for each endpoint.
-> 2. `FOR UPDATE SKIP LOCKED` is allowed inside a `LATERAL` subquery that sits inside a CTE, and it locks only the rows that subquery returns.
-> 3. Under the row lock, the subquery's `WHERE` (status, due time) is re-checked against the latest committed version of the row (EvalPlanQual), so a row another worker claimed is skipped, not claimed twice.
+> **Verified 2027-01-01 on PostgreSQL 18.7**, with a 100k-row backlog:
+> - `LIMIT a.take` is re-evaluated for each endpoint, and `FOR UPDATE SKIP LOCKED` works inside the `LATERAL`.
+> - 8 workers contending for 10k attempts made no duplicate claims.
+> - A healthy endpoint's row was claimed in the first round whether the backlogged endpoint was ready, at capacity, half-open, breaker-open or paused.
 >
-> The *No head-of-line blocking* and *No duplicate claims* integration tests (§9) settle all three, and `EXPLAIN ANALYZE` should show index-only seeks on `idx_attempts_endpoint_due` in `queued`. **If (1) fails**, the fallback is `LIMIT` set to the largest possible `max_concurrency`, with an outer filter of `ROW_NUMBER() OVER (PARTITION BY endpoint_id) <= take`. That locks a few extra rows for the length of the statement, which is harmless but slightly wasteful. **If (2) or (3) fails**, the claim splits into two statements in one transaction: first compute `alloc` without taking locks, then claim with one `FOR UPDATE SKIP LOCKED` query per endpoint, batched in a pgx pipeline. Remove this note once the tests pass.
+> Three details in the query matter for performance; don't simplify them away:
+> - **`wanted` counts the due rows.** Allocating by free capacity alone hands most of the batch to endpoints with one due row: 500 endpoints with one event each drained at 4 per round instead of 32.
+> - **`ORDER BY` inside `wanted`** makes the planner use `idx_attempts_endpoint_due` instead of scanning the table.
+> - **`a.id = ANY (ARRAY(…))`** instead of `UPDATE … FROM due`, which was planned as a sequential scan of `delivery_attempts` (39 ms against 0.7 ms).
 
-**Cost and upgrade path.** Every round does one index seek per endpoint with queued work, plus one in-flight count per ready endpoint. At around 10k endpoints with queued work that's tens of milliseconds, and the claim-duration histogram (§8) shows it. If it becomes the bottleneck, add a denormalised `endpoints.next_due_at` kept up to date on every attempt write, so `queued` becomes an index range scan on `endpoints`. That isn't in v1, because every attempt write path would then have to maintain it correctly.
+**Cost and upgrade path.** Every round does one index seek and one in-flight count per endpoint with queued work. At 10k such endpoints that took about 140 ms on a developer machine, and the claim-duration histogram (§8) shows it. If it becomes the bottleneck, add a denormalised `endpoints.next_due_at` kept up to date on every attempt write, so `queued` becomes an index range scan on `endpoints`. That isn't in v1, because every attempt write path would then have to maintain it correctly.
+
+**`max_concurrency` is at most 64,** checked when an endpoint is created or updated. Without a limit, one slow endpoint could take all of a worker's 256 slots and block every other tenant. At 64 it can use at most a quarter of them.
 
 **Honest caveat:** two workers claiming at the same moment can both see the same free count, so the database budget is a *soft* global cap that can briefly overshoot. The in-process semaphore below is the *hard* per-process cap.
 
 ### 5.3 Dispatch
 ```go
-func (w *Worker) claimAndDispatch(ctx context.Context) (int, error) {
+func (w *Worker) claimAndDispatch(ctx, hardStop context.Context) (requested, got int, err error) {
 	n := min(w.cfg.BatchSize, w.cfg.MaxInFlight-int(w.inFlight.Load()))
 	if n <= 0 {
-		return 0, nil // saturated; never claim work that can't start
+		return n, 0, nil // saturated; never claim work that can't start
 	}
-	jobs, err := w.store.Claim(ctx, w.id, n, w.cfg.LeaseTTL)
+	// One RecordTimeout deadline, not cancelled by shutdown. Secrets are decrypted here; a job
+	// whose secret can't be is recorded as failed and never reaches the limiter.
+	// claimed counts those too: a full batch must not look short.
+	jobs, claimed, err := w.claimAndLoad(ctx, n, w.limiters.Caps())
 	for _, j := range jobs {
 		w.inFlight.Add(1)
 		w.wg.Add(1)
-		go w.run(ctx, j) // the poll loop never blocks on a slow endpoint
+		// Synchronous, so the next claim's caps already count this job.
+		el := w.limiters.Enqueue(j.EndpointID, j.RateLimitRPS, j.MaxConcurrency)
+		go w.run(ctx, hardStop, j, el) // the poll loop never blocks on a slow endpoint
 	}
-	return len(jobs), err
+	return n, claimed, err
 }
 
-func (w *Worker) run(ctx context.Context, j Job) {
+func (w *Worker) run(ctx, hardStop context.Context, j Job, el *limiterEntry) {
+	defer w.wake() // a slot is free: the poller may be able to claim again (§5.2)
 	defer w.wg.Done()
 	defer w.inFlight.Add(-1)
 
-	el := w.limiters.Get(j.EndpointID, j.RateLimitRPS, j.MaxConcurrency)
-
-	// Bounded queue wait: semaphore slot + token. rate.Limiter.Wait fails fast
-	// (without consuming a token) if the wait would exceed the deadline.
-	waitCtx, cancel := context.WithTimeout(ctx, w.cfg.MaxQueueWait)
-	defer cancel()
-	if err := el.Acquire(waitCtx); err != nil {
+	// Bounded queue wait: semaphore slot + token. Fails at once, without using
+	// a token, if the wait would exceed MaxQueueWait.
+	release, err := el.Acquire(ctx)
+	if err != nil {
 		w.release(j) // never sent → hand back, attempt not counted
 		return
 	}
-	defer el.Release()
+	defer release()
+	if ctx.Err() != nil { // shutting down: don't start a new request
+		w.release(j)
+		return
+	}
 
-	res := w.deliver(j)  // own deadline: RequestTimeout (§5.4)
-	w.record(j, res)     // single tx: fenced attempt update + log + breaker
+	res := w.deliver(hardStop, j) // own deadline: RequestTimeout (§5.4)
+	w.record(j, res)              // single tx: fenced attempt update + log + breaker
 }
 ```
-- **Limiter registry:** a `sync.Mutex`-guarded map of `endpointID → {*rate.Limiter, sem chan struct{}, factor, lastUsed}`. When limits change, `SetLimit` / `SetBurst` are applied in place. A janitor removes entries idle for more than 10 minutes that have no slot held.
+- **Limiter registry:** a `sync.Mutex`-guarded map of `endpointID → {*rate.Limiter, sem chan struct{}, factor, lastUsed}`. When the rate changes, `SetLimit` / `SetBurst` are applied in place. When `max_concurrency` changes, a new semaphore replaces the old one, and holders release the one they acquired. A janitor removes entries idle for more than 10 minutes that have no slot held.
+- **Claim caps:** before each claim, the registry reports every endpoint whose token bucket can't start `max_concurrency` more requests within 80% of `MaxQueueWait`, along with how many it can. The claim query takes that as an upper limit (§5.2). Without it, a backlogged endpoint with a low rate limit is claimed and released in a tight loop.
 - **Rate split across workers:** `rate_limit_rps` is a *global* limit. Each worker applies `rate.Limit(rps / liveWorkers × factor)` with burst `max(1, rps / liveWorkers)`. `rate.Limit` is a float, so a 1 rps limit across 3 workers really is ⅓ rps each. `liveWorkers` comes from the worker registry (§5.10), and a membership change re-applies the limit to every entry. Like the concurrency budget, this is a soft cap: when a worker dies, the others under-send for up to 30s until it drops out of the registry.
-- **Adaptive backoff on 429:** `factor` starts at 1.0. Each 429 halves it, down to a floor of 1/16. After every minute without a 429 it recovers by 0.1, up to 1.0. Together with the `Retry-After` floor on the retry delay, this is how a polite client responds to backpressure.
+- **Adaptive backoff on 429:** `factor` starts at 1.0. A 429 halves it, down to a floor of 1/16, at most once per second per endpoint, so one burst of concurrent 429s counts once. After every minute without a 429 it recovers by 0.1, up to 1.0. Together with the `Retry-After` floor on the retry delay, this is how a polite client responds to backpressure.
 - **HTTP transport** (one shared `http.Client`; never `http.DefaultClient`):
   - `Proxy: nil` (set explicitly; environment proxies are ignored)
   - `DialContext`: `net.Dialer{Timeout: 2s, KeepAlive: 30s, Control: ssrfPolicy.Control}`
@@ -457,9 +465,9 @@ func (w *Worker) run(ctx context.Context, j Job) {
 The lease must outlive everything a worker might do while holding it, or the sweeper re-queues live work and the endpoint gets a duplicate:
 
 ```text
-MaxQueueWait (5s) + RequestTimeout (10s) + RecordTimeout (5s)  <  LeaseTTL (30s)
+RecordTimeout (5s, claim + load) + MaxQueueWait (5s) + RequestTimeout (10s) + RecordTimeout (5s)  <  LeaseTTL (30s)
 ```
-`internal/config` refuses to start if this doesn't hold. Because every phase is bounded, no lease heartbeat is needed.
+The first term covers the claim query and loading the jobs, which share one deadline. `internal/config` refuses to start if this doesn't hold. Because every phase is bounded, no lease heartbeat is needed.
 
 ### 5.5 Retries & backoff (full jitter)
 ```go
@@ -512,7 +520,9 @@ SET consecutive_failures = consecutive_failures + 1,
         THEN breaker_trips + 1 ELSE breaker_trips END,
     updated_at = NOW()
 WHERE id = $1
-RETURNING is_active AND failing_since < NOW() - $3::interval AS auto_disable;
+RETURNING new.breaker_trips > old.breaker_trips AS opened,       -- PostgreSQL 18 OLD/NEW
+          is_active AND consecutive_failures >= $2
+                    AND failing_since < NOW() - $3::interval AS auto_disable;
 
 -- only if auto_disable: disable the endpoint and dead-letter its queue (same tx)
 UPDATE endpoints
@@ -521,9 +531,15 @@ SET is_active = FALSE, auto_disabled_at = NOW(),
     updated_at = NOW()
 WHERE id = $1 AND is_active;
 
+-- first 5,000 only: 100k rows take about 3s, too close to RecordTimeout (5s).
+-- The endpoint is inactive now, so nothing is claimed; the sweeper drains the rest (§5.8).
 UPDATE delivery_attempts
 SET status = 'dead_letter', last_error = 'endpoint auto-disabled', updated_at = NOW()
-WHERE endpoint_id = $1 AND status IN ('pending', 'retrying');
+WHERE id = ANY (ARRAY(
+    SELECT id FROM delivery_attempts
+    WHERE endpoint_id = $1 AND status IN ('pending', 'retrying')
+    LIMIT 5000
+    FOR UPDATE SKIP LOCKED));
 
 -- breaker on success: only write when there is something to reset
 UPDATE endpoints
@@ -531,7 +547,7 @@ SET consecutive_failures = 0, failing_since = NULL, disabled_until = NULL,
     breaker_trips = 0, updated_at = NOW()
 WHERE id = $1 AND (consecutive_failures <> 0 OR disabled_until IS NOT NULL);
 ```
-A 429 runs neither breaker statement (§3). Only the fenced attempt update and the log row are written.
+Three results run neither breaker statement (§3): a 429, a failure that isn't the endpoint's (the signing secret can't be decrypted, or the worker aborted the request at the end of its shutdown grace), and a result whose lease was lost. The log row is written before the breaker update, so the endpoint row is locked only at the very end of the transaction.
 The `delivery_logs` row is inserted whether or not the fenced update matched. It records what really happened on the wire, and `lease_lost = true` marks the zero-row case. The record context is `context.WithTimeout(context.WithoutCancel(ctx), RecordTimeout)`, so a shutdown signal doesn't abort the write, but a stuck database can't hang the worker either. Errors are logged with `slog`; they are never thrown away.
 
 ### 5.7 Graceful shutdown
@@ -562,27 +578,42 @@ WHERE id IN (
     FOR UPDATE SKIP LOCKED
 );
 
--- Stragglers of an auto-disabled endpoint: in-flight attempts that failed after the
--- auto-disable transaction (or were swept above) land in 'retrying'. Dead-letter them.
-UPDATE delivery_attempts a
+-- Queue of an auto-disabled endpoint: whatever the auto-disable transaction left behind
+-- (§5.6), plus attempts that landed in 'retrying' afterwards. Dead-letter them.
+UPDATE delivery_attempts
 SET status = 'dead_letter', last_error = 'endpoint auto-disabled', updated_at = NOW()
-FROM endpoints e
-WHERE e.id = a.endpoint_id
-  AND e.auto_disabled_at IS NOT NULL
-  AND a.status IN ('pending', 'retrying');
+WHERE id = ANY (ARRAY(
+    SELECT a.id
+    FROM endpoints e
+    JOIN delivery_attempts a ON a.endpoint_id = e.id
+    WHERE e.auto_disabled_at IS NOT NULL
+      AND a.status IN ('pending', 'retrying')
+    LIMIT 5000
+    FOR UPDATE OF a SKIP LOCKED));
 ```
+Each statement repeats while it returns a full batch, at most 20 times per sweep. `SKIP LOCKED` keeps sweepers on different workers from deadlocking on the same rows.
 
 ### 5.9 Replay
 ```sql
+-- one batch; $3 = optional lower bound, $4 = when this replay started (DB clock)
 UPDATE delivery_attempts
 SET status = 'pending', attempt_count = 0, next_attempt_at = NOW(),
     last_error = NULL, last_http_status = NULL, locked_by = NULL, locked_until = NULL,
     updated_at = NOW()
-WHERE tenant_id = $1 AND status = 'dead_letter'
-  AND endpoint_id = $2
-  AND ($3::timestamptz IS NULL OR created_at >= $3);
+WHERE id = ANY (ARRAY(
+    SELECT id FROM delivery_attempts
+    WHERE tenant_id = $1 AND endpoint_id = $2 AND status = 'dead_letter'
+      AND ($3::timestamptz IS NULL OR created_at >= $3::timestamptz)
+      AND updated_at < $4::timestamptz
+    LIMIT 5000
+    FOR UPDATE SKIP LOCKED));
 ```
-Single replay uses the same statement keyed by `id`. A bulk replay is safe without extra pacing because the claim budget and token bucket already throttle delivery to the endpoint. Replay is refused for soft-deleted endpoints. `POST /v1/endpoints/{id}/enable` clears `auto_disabled_at` and the breaker state, and with `{"replay": true}` it runs the bulk replay in the same transaction.
+- **Batches.** Bulk replay repeats the statement until a batch comes back short, with one transaction per batch, so a large DLQ never holds the endpoint row for long. The `$4` cutoff stops the loop from picking up attempts that were replayed, failed and dead-lettered again meanwhile. An interrupted replay is safe to repeat.
+- **Locking.** Each transaction first locks the endpoint row with `FOR NO KEY UPDATE` and then touches attempts. `FOR UPDATE` would block ingest, because fan-out's foreign-key check takes `FOR KEY SHARE` on the endpoint. Single replay locks the endpoint the same way, then runs one plain `UPDATE … WHERE id = $1 AND status = 'dead_letter'`; no row updated means `not_dead_letter`. It must never lock the attempt with `SELECT … FOR UPDATE`: recording a result locks the attempt and then the endpoint, so the two would deadlock.
+- **Refusals.** A soft-deleted endpoint gives `404`. An auto-disabled endpoint gives `409 endpoint_disabled` (checked before `not_dead_letter`), because the sweeper would dead-letter the attempts again (§5.8); use `/enable` with `replay`. A manually paused endpoint is allowed, and its attempts wait for the resume.
+- **Pacing.** None is needed: the claim budget and token bucket already throttle delivery to the endpoint.
+- **Enable.** `POST /v1/endpoints/{id}/enable` sets `is_active = TRUE` and clears `auto_disabled_at`, `disabled_reason` and the breaker state in one transaction. With `{"replay": true}` it then runs the bulk replay. Both parts are idempotent.
+- After any replay or enable, the workers are notified (§5.1).
 
 ### 5.10 Worker registry & endpoint purge
 - **Heartbeat** (every 10s): `INSERT INTO workers (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET heartbeat_at = NOW()`. A worker counts as live if `heartbeat_at > NOW() - interval '30 seconds'`. Each heartbeat reads the live count, updates the rate split (§5.3) if it changed, and deletes rows that have been dead for more than 10 minutes. On graceful shutdown the worker deletes its own row.
@@ -657,14 +688,14 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 |---|---|
 | `POST /v1/events` | Ingest (body and `Idempotency-Key` header: §5.1). `202 {"id","attempts"}` when new, `200` with the same shape on an idempotent repeat with the same body, `409 idempotency_key_reused` if the key was already used with a different body. |
 | `GET /v1/events/{id}` | The event and its attempts across endpoints (shape below). A malformed ID returns `400`; an unknown ID or another tenant's event returns `404`. |
-| `POST /v1/endpoints` · `GET /v1/endpoints` · `GET/PATCH/DELETE /v1/endpoints/{id}` | Endpoint CRUD. The secret is returned on create only. `PATCH is_active` pauses or resumes; resuming an auto-disabled endpoint behaves like `/enable`. `DELETE` is a soft delete that is purged in the background (§5.10). |
+| `POST /v1/endpoints` · `GET /v1/endpoints` · `GET/PATCH/DELETE /v1/endpoints/{id}` | Endpoint CRUD. The secret is returned on create only. `max_concurrency` is 1–64 (§5.2). `PATCH is_active` pauses or resumes; resuming an auto-disabled endpoint behaves like `/enable`. `DELETE` is a soft delete that is purged in the background (§5.10). |
 | `POST /v1/endpoints/{id}/rotate-secret` | Secret rotation (§6.3). |
-| `POST /v1/endpoints/{id}/enable` | Clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters. |
+| `POST /v1/endpoints/{id}/enable` | Activate the endpoint and clear the auto-disable and breaker state. `{"replay": true}` also bulk-replays the endpoint's dead letters. `200 {"id","is_active":true,"replayed":n}`. |
 | `POST /v1/endpoints/{id}/test` | Send a `captainhook.ping` event to this endpoint only. |
 | `GET /v1/attempts?status=&endpoint_id=` | List or filter attempts (for example the DLQ). |
 | `GET /v1/attempts/{id}/logs` | Every execution with headers, status, snippet and timing. |
-| `POST /v1/attempts/{id}/replay` | Replay one attempt from the DLQ. |
-| `POST /v1/endpoints/{id}/replay` | Bulk replay of an endpoint's DLQ (`{"since": ...}` optional). |
+| `POST /v1/attempts/{id}/replay` | Replay one attempt from the DLQ. `200 {"id","status":"pending"}`. `409 not_dead_letter` if it isn't in the DLQ, `409 endpoint_disabled` if its endpoint is auto-disabled. |
+| `POST /v1/endpoints/{id}/replay` | Bulk replay of an endpoint's DLQ (`{"since": "<RFC 3339>"}` optional, compared with the attempt's `created_at`). `200 {"replayed": n}`, or `409 endpoint_disabled`. |
 | `GET /healthz` · `GET /readyz` · `GET /metrics` | Liveness, readiness (database ping), Prometheus. |
 
 **Scopes per route:** `events:write` for `POST /v1/events`. `attempts:read` for `GET` on events and attempts. `endpoints:manage` for every endpoint route except the replay routes. `attempts:replay` for both replay routes.
@@ -683,7 +714,7 @@ JSON API, versioned under `/v1`, `Authorization: Bearer <key>`, keyset paginatio
 }
 ```
 
-**Error codes:** `invalid_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `idempotency_key_reused` (409), `payload_too_large` (413), `rate_limited` (429), `internal` (500).
+**Error codes:** `invalid_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `idempotency_key_reused` (409), `not_dead_letter` (409), `endpoint_disabled` (409), `payload_too_large` (413), `rate_limited` (429), `internal` (500).
 
 **Dashboard** (`internal/web`; `html/template` + htmx; assets embedded with `embed`, no JS build step). It calls the same service layer as the JSON API, not the API over HTTP.
 - **Overview:** queue depth by status, delivery success rate, open breakers.
@@ -755,10 +786,10 @@ The receiver takes failure profiles per endpoint path (`latency`, `fail_rate`, `
 | # | Scope | Done when |
 |---|---|---|
 | M1 | Schema and migrations, `hookctl` bootstrap (tenant, API key, endpoint), API keys, ingest and fan-out, `GET /v1/events/{id}`, signing secrets encrypted at rest, Standard Webhooks signing, basic worker (simple claim → deliver → record) with status classification, backoff and `lease_seq` fencing, CI | An event POSTed with curl reaches the demo receiver, signed. Signature test vectors pass. Integration tests pass in CI. |
-| M2 | Fair claim (skip-scan + tenant round-robin), sweeper, release on shutdown, DLQ and replay, circuit breaker and auto-disable, worker registry and rate split, coalesced `LISTEN/NOTIFY` | The unverified claim-query assumptions in §5.2 are confirmed, or the fallback is adopted. Head-of-line, chaos and duplicate-claim tests pass under `-race`. |
+| M2 | Fair claim (skip-scan + tenant round-robin), limiter registry, sweeper, release on shutdown, DLQ replay and `/enable` (`hookctl` and the three API routes), circuit breaker and auto-disable, worker registry and rate split, coalesced `LISTEN/NOTIFY` | Head-of-line, chaos (a real worker process killed mid-run) and duplicate-claim tests pass under `-race`. |
 | M3 | SSRF policy, secret rotation, `pkg/verify` | SSRF tables pass. The receiver verifies every request with `pkg/verify`. |
 | M4 | Metrics, Grafana, load harness, README with diagram and benchmark results | All four §9 scenarios are run and their numbers published. |
-| M5 | Dashboard and the rest of the API surface | DLQ bulk replay works end to end from the UI. |
+| M5 | Dashboard, the rest of the API surface, and the hourly retention and endpoint-purge jobs (§4, §5.10) | DLQ bulk replay works end to end from the UI. Retention and purge tests (§9) pass. |
 
 The M1 worker uses a simple claim: the oldest due rows across all endpoints, with `FOR UPDATE SKIP LOCKED`. That is the global scan §5.2 rejects, and it exists only until M2 replaces it with the fair claim. It sits behind the same store interface, so dispatch code doesn't change. Until M2, the worker polls on the 1s tick without `LISTEN/NOTIFY`, and a crashed worker's leases aren't swept.
 
