@@ -22,6 +22,9 @@ var ErrIdempotencyKeyReused = errors.New("idempotency key already used with a di
 type Service struct {
 	Store *store.Store
 	Now   func() time.Time // defaults to time.Now
+	// Notify wakes the workers. It is called after the commit, when a new event
+	// has at least one attempt; nil means off.
+	Notify func()
 }
 
 // Result describes an ingested (or repeated) event.
@@ -83,6 +86,9 @@ func (s *Service) Ingest(ctx context.Context, tenantID uuid.UUID, idempotencyKey
 	})
 	if err != nil {
 		return Result{}, err
+	}
+	if s.Notify != nil && res.Created && res.Attempts > 0 {
+		s.Notify()
 	}
 	return res, nil
 }

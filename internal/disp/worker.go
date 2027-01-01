@@ -33,6 +33,7 @@ type Store interface {
 	SweepAutoDisabled(ctx context.Context) (int64, error)
 	Heartbeat(ctx context.Context, workerID string) (live int, err error)
 	Deregister(ctx context.Context, workerID string) error
+	Listen(ctx context.Context, onReady, onNotify func()) error
 }
 
 // Job is a claimed attempt ready to send.
@@ -58,7 +59,7 @@ type Worker struct {
 	wakeCh   chan struct{} // capacity 1
 	inFlight atomic.Int64
 	wg       sync.WaitGroup // attempts
-	bg       sync.WaitGroup // heartbeat, sweeper, janitor
+	bg       sync.WaitGroup // heartbeat, sweeper, janitor, listener
 	rand     randInt64N     // nil = math/rand/v2
 }
 

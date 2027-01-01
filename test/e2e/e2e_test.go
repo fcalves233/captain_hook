@@ -24,6 +24,7 @@ import (
 	"github.com/fcalves233/captain_hook/internal/disp"
 	"github.com/fcalves233/captain_hook/internal/endpoints"
 	"github.com/fcalves233/captain_hook/internal/ingest"
+	"github.com/fcalves233/captain_hook/internal/notify"
 	"github.com/fcalves233/captain_hook/internal/secrets"
 	"github.com/fcalves233/captain_hook/internal/sign"
 	"github.com/fcalves233/captain_hook/internal/store"
@@ -72,13 +73,19 @@ func TestEventReachesReceiverSigned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. API and worker.
+	// 3. API, notifier and worker. The poll tick is too slow to help: the
+	// delivery depends on LISTEN/NOTIFY.
+	nt := notify.New(st, quiet)
+	nctx, stopNotifier := context.WithCancel(context.Background())
+	notifierDone := make(chan struct{})
+	go func() { defer close(notifierDone); nt.Run(nctx) }()
+	defer func() { stopNotifier(); <-notifierDone }()
 	apiSrv := httptest.NewServer((&api.Server{
-		Store: st, Auth: &auth.Authenticator{Store: st, Log: quiet}, Ingest: &ingest.Service{Store: st}, Log: quiet,
+		Store: st, Auth: &auth.Authenticator{Store: st, Log: quiet}, Ingest: &ingest.Service{Store: st, Notify: nt.Signal}, Log: quiet,
 	}).Handler())
 	defer apiSrv.Close()
 	cfg := config.Worker{
-		BatchSize: 32, MaxInFlight: 256, PollInterval: 50 * time.Millisecond, LeaseTTL: 30 * time.Second,
+		BatchSize: 32, MaxInFlight: 256, PollInterval: time.Minute, LeaseTTL: 30 * time.Second,
 		MaxQueueWait: 5 * time.Second, RequestTimeout: 10 * time.Second, RecordTimeout: 5 * time.Second, ShutdownGrace: 20 * time.Second,
 		SweepInterval: 15 * time.Second, HeartbeatInterval: 10 * time.Second, BreakerThreshold: 10, AutoDisableAfter: 120 * time.Hour,
 	}

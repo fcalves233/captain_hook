@@ -16,6 +16,7 @@ import (
 	"github.com/fcalves233/captain_hook/internal/auth"
 	"github.com/fcalves233/captain_hook/internal/config"
 	"github.com/fcalves233/captain_hook/internal/ingest"
+	"github.com/fcalves233/captain_hook/internal/notify"
 	"github.com/fcalves233/captain_hook/internal/store"
 )
 
@@ -44,10 +45,18 @@ func run(ctx context.Context, cfg config.API, log *slog.Logger) error {
 	}
 	defer st.Close()
 
+	// The notifier outlives the server, so the last request's signal still goes
+	// out. Deferred after st.Close, it also stops before the pool closes.
+	nt := notify.New(st, log)
+	nctx, stopNotifier := context.WithCancel(context.WithoutCancel(ctx))
+	notifierDone := make(chan struct{})
+	go func() { defer close(notifierDone); nt.Run(nctx) }()
+	defer func() { stopNotifier(); <-notifierDone }()
+
 	s := &api.Server{
 		Store:  st,
 		Auth:   &auth.Authenticator{Store: st, Log: log},
-		Ingest: &ingest.Service{Store: st},
+		Ingest: &ingest.Service{Store: st, Notify: nt.Signal},
 		Log:    log,
 	}
 	srv := &http.Server{

@@ -11,6 +11,9 @@ const (
 	janitorInterval   = time.Minute
 	deregisterTimeout = 2 * time.Second
 	maxSweepBatches   = 20 // per statement and sweep
+
+	minListenBackoff = time.Second
+	maxListenBackoff = 30 * time.Second
 )
 
 // startBackground starts the periodic jobs. They stop with ctx; w.bg tracks
@@ -19,6 +22,30 @@ func (w *Worker) startBackground(ctx context.Context) {
 	w.every(ctx, w.cfg.HeartbeatInterval, w.heartbeat)
 	w.every(ctx, w.cfg.SweepInterval, w.sweep)
 	w.every(ctx, janitorInterval, func(context.Context) { w.limiters.Janitor() })
+	w.bg.Add(1)
+	go func() { defer w.bg.Done(); w.listen(ctx) }()
+}
+
+// listen wakes the poller on every notification, reconnecting with backoff. A
+// new subscription wakes it too: notifications sent while disconnected are lost.
+func (w *Worker) listen(ctx context.Context) {
+	backoff := minListenBackoff
+	for {
+		err := w.store.Listen(ctx, func() {
+			backoff = minListenBackoff
+			w.wake()
+		}, w.wake)
+		if ctx.Err() != nil {
+			return
+		}
+		w.log.Warn("listener disconnected", "err", err, "retry_in", backoff.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, maxListenBackoff)
+	}
 }
 
 func (w *Worker) every(ctx context.Context, interval time.Duration, fn func(context.Context)) {
