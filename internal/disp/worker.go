@@ -23,7 +23,7 @@ import (
 
 // Store is the persistence the worker needs; *store.Store satisfies it.
 type Store interface {
-	Claim(ctx context.Context, workerID string, n int, lease time.Duration) ([]store.Claimed, error)
+	Claim(ctx context.Context, p store.ClaimParams) ([]store.Claimed, error)
 	LoadJobs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]store.JobRow, error)
 	RecordSuccess(ctx context.Context, c store.Claimed, httpStatus int, log store.LogEntry) (leaseLost bool, err error)
 	RecordFailure(ctx context.Context, c store.Claimed, nextStatus string, delay time.Duration,
@@ -134,7 +134,9 @@ func (w *Worker) claimAndDispatch(ctx, hardStop context.Context) (requested, got
 	if n <= 0 {
 		return n, 0, nil // saturated; never claim work that can't start
 	}
-	claimed, err := w.store.Claim(ctx, w.id, n, w.cfg.LeaseTTL)
+	claimed, err := w.store.Claim(ctx, store.ClaimParams{
+		WorkerID: w.id, Batch: n, Lease: w.cfg.LeaseTTL, BreakerThreshold: w.cfg.BreakerThreshold,
+	})
 	if err != nil {
 		return n, 0, err
 	}

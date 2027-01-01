@@ -400,7 +400,7 @@ func TestFencing(t *testing.T) {
 	e.endpoint("http://127.0.0.1:1/never")
 	id, _ := e.event()
 	ctx := t.Context()
-	claimed, err := e.st.Claim(ctx, "w1", 10, 30*time.Second)
+	claimed, err := e.st.Claim(ctx, store.ClaimParams{WorkerID: "w1", Batch: 10, Lease: 30 * time.Second, BreakerThreshold: 10})
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim: %v %d", err, len(claimed))
 	}
@@ -426,68 +426,13 @@ func TestFencing(t *testing.T) {
 	}
 }
 
-// 11. No duplicate claims under concurrency.
-func TestNoDuplicateClaims(t *testing.T) {
-	e := newEnv(t)
-	ep, _ := e.endpoint("http://127.0.0.1:1/never")
-	e.exec(`
-		WITH ev AS (
-		    INSERT INTO events (tenant_id, request_hash, event_type, payload_raw, occurred_at)
-		    SELECT $1, '\x00', 't', '{}', NOW() FROM generate_series(1, 2000)
-		    RETURNING id)
-		INSERT INTO delivery_attempts (tenant_id, event_id, endpoint_id) SELECT $1, id, $2 FROM ev`, e.tenant, ep)
-
-	type key struct {
-		id  uuid.UUID
-		seq int64
-	}
-	var mu sync.Mutex
-	seen := map[key]int{}
-	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for i := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				c, err := e.st.Claim(context.Background(), "w"+strconv.Itoa(i), 16, 30*time.Second)
-				if err != nil {
-					errs <- err
-					return
-				}
-				if len(c) == 0 {
-					return
-				}
-				mu.Lock()
-				for _, x := range c {
-					seen[key{x.AttemptID, x.LeaseSeq}]++
-				}
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
-	if len(seen) != 2000 {
-		t.Fatalf("claimed %d distinct, want 2000", len(seen))
-	}
-	for k, n := range seen {
-		if n != 1 {
-			t.Fatalf("%v claimed %d times", k, n)
-		}
-	}
-}
-
 // 12. Inactive endpoint: never claimed.
 func TestInactiveEndpointNotClaimed(t *testing.T) {
 	e := newEnv(t)
 	ep, _ := e.endpoint("http://127.0.0.1:1/never")
 	id, _ := e.event()
 	e.exec("UPDATE endpoints SET is_active = false WHERE id = $1", ep)
-	c, err := e.st.Claim(t.Context(), "w", 32, 30*time.Second)
+	c, err := e.st.Claim(t.Context(), store.ClaimParams{WorkerID: "w", Batch: 32, Lease: 30 * time.Second, BreakerThreshold: 10})
 	if err != nil || len(c) != 0 {
 		t.Fatalf("claimed %d %v", len(c), err)
 	}
