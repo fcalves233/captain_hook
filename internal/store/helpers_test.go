@@ -86,3 +86,57 @@ func perEndpoint(cs []Claimed) map[uuid.UUID]int {
 	}
 	return out
 }
+
+func (d *db) int(sql string, args ...any) int {
+	d.t.Helper()
+	var n int
+	if err := d.st.Pool.QueryRow(d.t.Context(), sql, args...).Scan(&n); err != nil {
+		d.t.Fatal(err)
+	}
+	return n
+}
+
+// inFlight puts one new attempt of the endpoint in flight without going through
+// the claim query (which would refuse an open breaker).
+func (d *db) inFlight(tenant, endpoint uuid.UUID) Claimed {
+	d.t.Helper()
+	c := Claimed{TenantID: tenant, EndpointID: endpoint}
+	err := d.st.Pool.QueryRow(d.t.Context(), `
+		WITH ev AS (
+		    INSERT INTO events (tenant_id, request_hash, event_type, payload_raw, occurred_at)
+		    VALUES ($1, '\x00', 't', '{}', NOW()) RETURNING id)
+		INSERT INTO delivery_attempts (tenant_id, event_id, endpoint_id, status, attempt_count, lease_seq, locked_by, locked_until)
+		SELECT $1, id, $2, 'in_flight', 1, 1, 'w', NOW() + interval '30 seconds' FROM ev
+		RETURNING id, event_id, attempt_count, max_attempts, lease_seq`, tenant, endpoint).
+		Scan(&c.AttemptID, &c.EventID, &c.AttemptCount, &c.MaxAttempts, &c.LeaseSeq)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return c
+}
+
+type endpointRow struct {
+	Active       bool
+	Failures     int
+	FailingSince *time.Time
+	OpenFor      *float64 // seconds until disabled_until; nil when unset
+	Until        *time.Time
+	Trips        int
+	AutoDisabled *time.Time
+	Reason       *string
+	UpdatedAt    time.Time
+}
+
+func (d *db) ep(id uuid.UUID) endpointRow {
+	d.t.Helper()
+	var e endpointRow
+	err := d.st.Pool.QueryRow(d.t.Context(), `
+		SELECT is_active, consecutive_failures, failing_since, EXTRACT(EPOCH FROM disabled_until - NOW())::float8,
+		       disabled_until, breaker_trips, auto_disabled_at, disabled_reason, updated_at
+		FROM endpoints WHERE id = $1`, id).
+		Scan(&e.Active, &e.Failures, &e.FailingSince, &e.OpenFor, &e.Until, &e.Trips, &e.AutoDisabled, &e.Reason, &e.UpdatedAt)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return e
+}

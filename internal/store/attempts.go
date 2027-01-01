@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 // JobRow is what a worker needs to send a claimed attempt.
@@ -54,53 +53,4 @@ func (s *Store) LoadJobs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]Jo
 		return nil, fmt.Errorf("load jobs: %w", err)
 	}
 	return out, nil
-}
-
-// Fenced updates from SPEC §5.6.
-const recordSuccessSQL = `
-UPDATE delivery_attempts
-SET status = 'delivered', delivered_at = NOW(), last_http_status = $3, last_error = NULL,
-    locked_by = NULL, locked_until = NULL, updated_at = NOW()
-WHERE id = $1 AND status = 'in_flight' AND lease_seq = $2`
-
-const recordFailureSQL = `
-UPDATE delivery_attempts
-SET status = $3,
-    next_attempt_at = CASE WHEN $3 = 'retrying'
-                           THEN NOW() + make_interval(secs => $4)
-                           ELSE next_attempt_at END,
-    last_http_status = $5, last_error = $6,
-    locked_by = NULL, locked_until = NULL, updated_at = NOW()
-WHERE id = $1 AND status = 'in_flight' AND lease_seq = $2`
-
-// RecordSuccess marks a claimed attempt delivered and writes its log row in one
-// transaction. leaseLost is true when the fenced update matched no row.
-func (s *Store) RecordSuccess(ctx context.Context, c Claimed, httpStatus int, log LogEntry) (leaseLost bool, err error) {
-	return s.record(ctx, c, log, func(tx pgx.Tx) (int64, error) {
-		tag, err := tx.Exec(ctx, recordSuccessSQL, c.AttemptID, c.LeaseSeq, httpStatus)
-		return tag.RowsAffected(), err
-	})
-}
-
-// RecordFailure moves a claimed attempt to nextStatus ('retrying' or
-// 'dead_letter') and writes its log row in one transaction.
-func (s *Store) RecordFailure(ctx context.Context, c Claimed, nextStatus string, delay time.Duration,
-	httpStatus *int, lastErr string, log LogEntry) (leaseLost bool, err error) {
-	return s.record(ctx, c, log, func(tx pgx.Tx) (int64, error) {
-		tag, err := tx.Exec(ctx, recordFailureSQL, c.AttemptID, c.LeaseSeq, nextStatus, delay.Seconds(), httpStatus, lastErr)
-		return tag.RowsAffected(), err
-	})
-}
-
-func (s *Store) record(ctx context.Context, c Claimed, log LogEntry, update func(pgx.Tx) (int64, error)) (bool, error) {
-	var lost bool
-	err := s.InTx(ctx, func(tx pgx.Tx) error {
-		n, err := update(tx)
-		if err != nil {
-			return fmt.Errorf("record attempt: %w", err)
-		}
-		lost = n == 0
-		return insertDeliveryLog(ctx, tx, c, log, lost)
-	})
-	return lost, err
 }

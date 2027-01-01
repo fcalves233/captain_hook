@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/fcalves233/captain_hook/internal/breaker"
 	"github.com/fcalves233/captain_hook/internal/config"
 	"github.com/fcalves233/captain_hook/internal/secrets"
 	"github.com/fcalves233/captain_hook/internal/sign"
@@ -25,9 +26,8 @@ import (
 type Store interface {
 	Claim(ctx context.Context, p store.ClaimParams) ([]store.Claimed, error)
 	LoadJobs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]store.JobRow, error)
-	RecordSuccess(ctx context.Context, c store.Claimed, httpStatus int, log store.LogEntry) (leaseLost bool, err error)
-	RecordFailure(ctx context.Context, c store.Claimed, nextStatus string, delay time.Duration,
-		httpStatus *int, lastErr string, log store.LogEntry) (leaseLost bool, err error)
+	RecordSuccess(ctx context.Context, c store.Claimed, httpStatus int, log store.LogEntry) (store.RecordResult, error)
+	RecordFailure(ctx context.Context, c store.Claimed, f store.FailureUpdate, log store.LogEntry) (store.RecordResult, error)
 }
 
 // Job is a claimed attempt ready to send.
@@ -206,7 +206,10 @@ func (w *Worker) process(ctx, hardStop context.Context, c store.Claimed, row sto
 			status = StatusDeadLetter
 		}
 		entry := store.LogEntry{AttemptNumber: c.AttemptCount, RequestHeaders: map[string]string{}, ErrorMessage: ptr(decryptErr)}
-		w.recordFailure(ctx, log, c, status, nextDelay(c.AttemptCount, 0, w.rand), nil, decryptErr, entry)
+		// Breaker nil: this failure isn't the endpoint's fault.
+		w.recordFailure(ctx, log, c, store.FailureUpdate{
+			NextStatus: status, Delay: nextDelay(c.AttemptCount, 0, w.rand), LastError: decryptErr,
+		}, entry)
 		return
 	}
 
@@ -233,15 +236,19 @@ func (w *Worker) process(ctx, hardStop context.Context, c store.Claimed, row sto
 	if status == StatusDelivered {
 		rctx, rcancel := w.recordCtx(ctx)
 		defer rcancel()
-		lost, err := w.store.RecordSuccess(rctx, c, res.Status, entry)
-		w.logRecord(log, status, res.Status, lost, err)
+		rec, err := w.store.RecordSuccess(rctx, c, res.Status, entry)
+		w.logRecord(log, status, res.Status, rec, err)
 		return
 	}
-	var delay time.Duration
+	f := store.FailureUpdate{NextStatus: status, HTTPStatus: httpStatus, LastError: lastErr}
 	if status == StatusRetrying {
-		delay = nextDelay(c.AttemptCount, ParseRetryAfter(res.RetryAfterRaw, time.Now()), w.rand)
+		f.Delay = nextDelay(c.AttemptCount, ParseRetryAfter(res.RetryAfterRaw, time.Now()), w.rand)
 	}
-	w.recordFailure(ctx, log, c, status, delay, httpStatus, lastErr, entry)
+	aborted := res.Status == 0 && hardStop.Err() != nil // by us, at the end of the shutdown grace
+	if breaker.CountsAsFailure(res.Status) && !aborted {
+		f.Breaker = &breaker.Policy{Threshold: w.cfg.BreakerThreshold, AutoDisableAfter: w.cfg.AutoDisableAfter}
+	}
+	w.recordFailure(ctx, log, c, f, entry)
 }
 
 func (w *Worker) recordCtx(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -249,26 +256,31 @@ func (w *Worker) recordCtx(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(context.WithoutCancel(ctx), w.cfg.RecordTimeout)
 }
 
-func (w *Worker) recordFailure(ctx context.Context, log *slog.Logger, c store.Claimed, status string, delay time.Duration,
-	httpStatus *int, lastErr string, entry store.LogEntry) {
+func (w *Worker) recordFailure(ctx context.Context, log *slog.Logger, c store.Claimed, f store.FailureUpdate, entry store.LogEntry) {
 	rctx, cancel := w.recordCtx(ctx)
 	defer cancel()
-	lost, err := w.store.RecordFailure(rctx, c, status, delay, httpStatus, lastErr, entry)
+	rec, err := w.store.RecordFailure(rctx, c, f, entry)
 	code := 0
-	if httpStatus != nil {
-		code = *httpStatus
+	if f.HTTPStatus != nil {
+		code = *f.HTTPStatus
 	}
-	w.logRecord(log.With("last_error", lastErr, "delay_s", delay.Seconds()), status, code, lost, err)
+	w.logRecord(log.With("last_error", f.LastError, "delay_s", f.Delay.Seconds()), f.NextStatus, code, rec, err)
 }
 
-func (w *Worker) logRecord(log *slog.Logger, status string, httpStatus int, lost bool, err error) {
+func (w *Worker) logRecord(log *slog.Logger, status string, httpStatus int, rec store.RecordResult, err error) {
 	switch {
 	case err != nil:
 		log.Error("record result failed", "status", status, "http_status", httpStatus, "err", err)
-	case lost:
+	case rec.LeaseLost:
 		log.Warn("lease_lost", "status", status, "http_status", httpStatus)
 	default:
 		log.Info("attempt recorded", "status", status, "http_status", httpStatus)
+	}
+	if rec.BreakerOpened {
+		log.Warn("breaker opened")
+	}
+	if rec.AutoDisabled {
+		log.Error("endpoint auto-disabled", "dead_lettered", rec.DeadLettered)
 	}
 }
 

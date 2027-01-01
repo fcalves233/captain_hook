@@ -407,18 +407,19 @@ func TestFencing(t *testing.T) {
 	e.exec("UPDATE delivery_attempts SET lease_seq = lease_seq + 1 WHERE event_id = $1", id)
 	before := e.attempt(id)
 
-	lost, err := e.st.RecordFailure(ctx, claimed[0], StatusRetrying, time.Minute, ptr(503), "HTTP 503",
+	res, err := e.st.RecordFailure(ctx, claimed[0],
+		store.FailureUpdate{NextStatus: StatusRetrying, Delay: time.Minute, HTTPStatus: ptr(503), LastError: "HTTP 503"},
 		store.LogEntry{AttemptNumber: 1, RequestHeaders: map[string]string{"webhook-id": id.String()}, ResponseStatus: ptr(503)})
-	if err != nil || !lost {
-		t.Fatalf("lost=%v err=%v", lost, err)
+	if err != nil || !res.LeaseLost {
+		t.Fatalf("lost=%v err=%v", res.LeaseLost, err)
 	}
 	after := e.attempt(id)
 	if after.Status != "in_flight" || after.LastError != nil || after.LeaseSeq != before.LeaseSeq || after.LastHTTP != nil {
 		t.Fatalf("row changed: %+v", after)
 	}
-	lost, err = e.st.RecordSuccess(ctx, claimed[0], 200, store.LogEntry{AttemptNumber: 1})
-	if err != nil || !lost || e.attempt(id).Status != "in_flight" {
-		t.Fatalf("success fencing: lost=%v err=%v", lost, err)
+	res, err = e.st.RecordSuccess(ctx, claimed[0], 200, store.LogEntry{AttemptNumber: 1})
+	if err != nil || !res.LeaseLost || e.attempt(id).Status != "in_flight" {
+		t.Fatalf("success fencing: lost=%v err=%v", res.LeaseLost, err)
 	}
 	l := e.logs(id)
 	if len(l) != 2 || !l[0].LeaseLost || !l[1].LeaseLost {
