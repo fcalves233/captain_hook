@@ -28,6 +28,11 @@ type Store interface {
 	LoadJobs(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]store.JobRow, error)
 	RecordSuccess(ctx context.Context, c store.Claimed, httpStatus int, log store.LogEntry) (store.RecordResult, error)
 	RecordFailure(ctx context.Context, c store.Claimed, f store.FailureUpdate, log store.LogEntry) (store.RecordResult, error)
+	Release(ctx context.Context, c store.Claimed) (leaseLost bool, err error)
+	SweepExpired(ctx context.Context) (int64, error)
+	SweepAutoDisabled(ctx context.Context) (int64, error)
+	Heartbeat(ctx context.Context, workerID string) (live int, err error)
+	Deregister(ctx context.Context, workerID string) error
 }
 
 // Job is a claimed attempt ready to send.
@@ -49,9 +54,12 @@ type Worker struct {
 	client   *http.Client
 	log      *slog.Logger
 	id       string
+	limiters *limiters
+	wakeCh   chan struct{} // capacity 1
 	inFlight atomic.Int64
-	wg       sync.WaitGroup
-	rand     randInt64N // nil = math/rand/v2
+	wg       sync.WaitGroup // attempts
+	bg       sync.WaitGroup // heartbeat, sweeper, janitor
+	rand     randInt64N     // nil = math/rand/v2
 }
 
 // New builds a worker with a fresh id (hostname + "-" + 6 random hex chars).
@@ -66,14 +74,21 @@ func New(cfg config.Worker, st Store, kr *secrets.Keyring, client *http.Client, 
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Worker{cfg: cfg, store: st, keyring: kr, client: client, id: id, log: log.With("worker_id", id)}
+	return &Worker{
+		cfg: cfg, store: st, keyring: kr, client: client, id: id, log: log.With("worker_id", id),
+		limiters: newLimiters(cfg.MaxQueueWait), wakeCh: make(chan struct{}, 1),
+	}
 }
 
 // ID returns the worker id used as locked_by.
 func (w *Worker) ID() string { return w.id }
 
-// Run claims and delivers until ctx is cancelled, then drains in-flight work
-// for up to ShutdownGrace before aborting the remaining requests.
+// minRoundGap keeps rounds apart, so being woken is never a busy loop (SPEC §5.2).
+const minRoundGap = 50 * time.Millisecond
+
+// Run claims and delivers until ctx is cancelled, then releases what was never
+// sent and drains in-flight work for up to ShutdownGrace before aborting the
+// remaining requests.
 func (w *Worker) Run(ctx context.Context) error {
 	// hardStop is the only context.Background()-derived context: in-flight
 	// requests use it so a shutdown signal lets them finish (SPEC §5.7).
@@ -81,20 +96,39 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer abort()
 
 	w.log.Info("worker started", "batch_size", w.cfg.BatchSize, "max_in_flight", w.cfg.MaxInFlight)
+	w.heartbeat(ctx) // before the first claim, so the rate split is right from the start
+	w.startBackground(ctx)
 	ticker := time.NewTicker(w.cfg.PollInterval)
 	defer ticker.Stop()
 	for {
+		start := time.Now()
 		w.round(ctx, hardStop)
 		select {
 		case <-ctx.Done():
-			return w.shutdown(abort)
+			return w.shutdown(ctx, abort)
+		case <-time.After(max(minRoundGap, time.Since(start))):
+		}
+		select {
+		case <-ctx.Done():
+			return w.shutdown(ctx, abort)
 		case <-ticker.C:
+		case <-w.wakeCh:
 		}
 	}
 }
 
-func (w *Worker) shutdown(abort context.CancelFunc) error {
+// wake makes the poller start a round soon. Signals coalesce.
+func (w *Worker) wake() {
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) shutdown(ctx context.Context, abort context.CancelFunc) error {
 	w.log.Info("worker stopping", "in_flight", w.inFlight.Load())
+	w.bg.Wait() // no heartbeat may re-register the worker after this
+	w.deregister(ctx)
 	done := make(chan struct{})
 	go func() { w.wg.Wait(); close(done) }()
 	select {
@@ -118,9 +152,7 @@ func (w *Worker) round(ctx, hardStop context.Context) {
 	for ctx.Err() == nil {
 		requested, got, err := w.claimAndDispatch(ctx, hardStop)
 		if err != nil {
-			if ctx.Err() == nil {
-				w.log.Error("claim failed", "err", err)
-			}
+			w.log.Error("claim failed", "err", err)
 			return
 		}
 		if requested <= 0 || got < requested {
@@ -129,43 +161,96 @@ func (w *Worker) round(ctx, hardStop context.Context) {
 	}
 }
 
+// claimAndDispatch runs one claim and starts a goroutine per attempt. got counts
+// every claimed attempt, also those that never become a job, so that a full
+// batch doesn't look short.
 func (w *Worker) claimAndDispatch(ctx, hardStop context.Context) (requested, got int, err error) {
 	n := min(w.cfg.BatchSize, w.cfg.MaxInFlight-int(w.inFlight.Load()))
 	if n <= 0 {
 		return n, 0, nil // saturated; never claim work that can't start
 	}
-	claimed, err := w.store.Claim(ctx, store.ClaimParams{
-		WorkerID: w.id, Batch: n, Lease: w.cfg.LeaseTTL, BreakerThreshold: w.cfg.BreakerThreshold,
-	})
+	claimed, rows, err := w.claimAndLoad(ctx, n)
 	if err != nil {
-		return n, 0, err
+		return n, len(claimed), err
 	}
-	if len(claimed) == 0 {
-		return n, 0, nil
+	for _, c := range claimed {
+		log := w.attemptLog(c)
+		row, ok := rows[c.AttemptID]
+		if !ok {
+			log.Error("claimed attempt not found by LoadJobs")
+			w.releaseAsync(ctx, []store.Claimed{c})
+			continue
+		}
+		j, err := w.buildJob(c, row)
+		w.inFlight.Add(1)
+		w.wg.Add(1)
+		if err != nil {
+			// Never sent, so it must not use up the endpoint's tokens or slots.
+			log.Error("cannot decrypt signing secret", "err", err)
+			go w.runUndecryptable(ctx, log, c)
+			continue
+		}
+		// Synchronous, so the next claim's caps already count this job.
+		el := w.limiters.Enqueue(j.EndpointID, row.RateLimitRPS, row.MaxConcurrency)
+		go w.run(ctx, hardStop, log, j, el) // the poll loop never blocks on a slow endpoint
+	}
+	return n, len(claimed), nil
+}
+
+// claimAndLoad claims up to n attempts and loads what is needed to send them,
+// under one RecordTimeout deadline (the first term of SPEC §5.4). A shutdown
+// signal doesn't cancel it: that could strand rows that were just leased.
+func (w *Worker) claimAndLoad(ctx context.Context, n int) ([]store.Claimed, map[uuid.UUID]store.JobRow, error) {
+	lctx, cancel := w.recordCtx(ctx)
+	defer cancel()
+	claimed, err := w.store.Claim(lctx, store.ClaimParams{
+		WorkerID: w.id, Batch: n, Lease: w.cfg.LeaseTTL, BreakerThreshold: w.cfg.BreakerThreshold, Caps: w.limiters.Caps(),
+	})
+	if err != nil || len(claimed) == 0 {
+		return nil, nil, err
 	}
 	ids := make([]uuid.UUID, len(claimed))
 	for i, c := range claimed {
 		ids[i] = c.AttemptID
 	}
-	// The rows are leased now: load them even if ctx was just cancelled, so
-	// they are delivered rather than stranded until the M2 sweeper.
-	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.RecordTimeout)
 	rows, err := w.store.LoadJobs(lctx, ids)
-	cancel()
 	if err != nil {
-		return n, len(claimed), fmt.Errorf("load jobs: %w", err)
+		w.releaseAsync(ctx, claimed)
+		return claimed, nil, fmt.Errorf("load jobs: %w", err)
 	}
-	for _, c := range claimed {
-		row, ok := rows[c.AttemptID]
-		if !ok {
-			w.log.Error("claimed attempt not found by LoadJobs", "attempt_id", c.AttemptID, "endpoint_id", c.EndpointID)
-			continue
+	return claimed, rows, nil
+}
+
+func (w *Worker) attemptLog(c store.Claimed) *slog.Logger {
+	return w.log.With("attempt_id", c.AttemptID, "endpoint_id", c.EndpointID, "event_id", c.EventID, "tenant_id", c.TenantID)
+}
+
+// releaseAsync hands back attempts that could not be loaded. It doesn't wake
+// the poller: with the database in trouble that would be a claim/release loop.
+func (w *Worker) releaseAsync(ctx context.Context, cs []store.Claimed) {
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		for _, c := range cs {
+			w.release(ctx, w.attemptLog(c), c, "not loaded")
 		}
-		w.inFlight.Add(1)
-		w.wg.Add(1)
-		go w.process(ctx, hardStop, c, row) // the poll loop never blocks on a slow endpoint
+	}()
+}
+
+// release hands an unsent attempt back to the queue, uncounted. If that fails
+// too, the sweeper recovers it.
+func (w *Worker) release(ctx context.Context, log *slog.Logger, c store.Claimed, reason string) {
+	rctx, cancel := w.recordCtx(ctx)
+	defer cancel()
+	lost, err := w.store.Release(rctx, c)
+	switch {
+	case err != nil:
+		log.Error("release failed", "reason", reason, "err", err)
+	case lost:
+		log.Warn("lease_lost", "status", "released")
+	default:
+		log.Debug("attempt released", "reason", reason)
 	}
-	return n, len(claimed), nil
 }
 
 func (w *Worker) buildJob(c store.Claimed, row store.JobRow) (Job, error) {
@@ -193,29 +278,52 @@ func (w *Worker) decryptKey(ct []byte, version int, endpointID uuid.UUID) ([]byt
 	return sign.ParseSecret(string(pt))
 }
 
-func (w *Worker) process(ctx, hardStop context.Context, c store.Claimed, row store.JobRow) {
+// runUndecryptable records the failure of an attempt whose signing secret can't
+// be decrypted.
+func (w *Worker) runUndecryptable(ctx context.Context, log *slog.Logger, c store.Claimed) {
+	defer w.wake()
 	defer w.wg.Done()
 	defer w.inFlight.Add(-1)
-	log := w.log.With("attempt_id", c.AttemptID, "endpoint_id", c.EndpointID, "event_id", c.EventID, "tenant_id", c.TenantID)
+	status := StatusRetrying
+	if c.AttemptCount >= c.MaxAttempts {
+		status = StatusDeadLetter
+	}
+	entry := store.LogEntry{AttemptNumber: c.AttemptCount, RequestHeaders: map[string]string{}, ErrorMessage: ptr(decryptErr)}
+	// Breaker nil: this failure isn't the endpoint's fault.
+	w.recordFailure(ctx, log, c, store.FailureUpdate{
+		NextStatus: status, Delay: nextDelay(c.AttemptCount, 0, w.rand), LastError: decryptErr,
+	}, entry)
+}
 
-	j, err := w.buildJob(c, row)
+// run waits for the endpoint's limits, sends the attempt and records the
+// result. The concurrency slot is held until the record is written, so the
+// local count matches the database's.
+func (w *Worker) run(ctx, hardStop context.Context, log *slog.Logger, j Job, el *limiterEntry) {
+	defer w.wake() // a slot is free: the poller may be able to claim again (SPEC §5.2)
+	defer w.wg.Done()
+	defer w.inFlight.Add(-1)
+
+	release, err := el.Acquire(ctx)
 	if err != nil {
-		log.Error("cannot decrypt signing secret", "err", err)
-		status := StatusRetrying
-		if c.AttemptCount >= c.MaxAttempts {
-			status = StatusDeadLetter
-		}
-		entry := store.LogEntry{AttemptNumber: c.AttemptCount, RequestHeaders: map[string]string{}, ErrorMessage: ptr(decryptErr)}
-		// Breaker nil: this failure isn't the endpoint's fault.
-		w.recordFailure(ctx, log, c, store.FailureUpdate{
-			NextStatus: status, Delay: nextDelay(c.AttemptCount, 0, w.rand), LastError: decryptErr,
-		}, entry)
+		w.release(ctx, log, j.Claimed, err.Error())
 		return
 	}
+	defer release()
+	if ctx.Err() != nil { // shutting down: don't start a new request
+		w.release(ctx, log, j.Claimed, "shutting down")
+		return
+	}
+	w.send(ctx, hardStop, log, j, el)
+}
 
+func (w *Worker) send(ctx, hardStop context.Context, log *slog.Logger, j Job, el *limiterEntry) {
+	c := j.Claimed
 	reqCtx, cancel := context.WithTimeout(hardStop, w.cfg.RequestTimeout)
 	res, headers := deliver(reqCtx, w.client, j, time.Now())
 	cancel()
+	if res.Status == http.StatusTooManyRequests {
+		el.On429()
+	}
 
 	entry := store.LogEntry{
 		AttemptNumber:  c.AttemptCount,

@@ -93,7 +93,12 @@ func (e *env) event() (uuid.UUID, []byte) {
 // startWorker runs a worker until the test ends.
 func (e *env) startWorker(cfg config.Worker) (*Worker, context.CancelFunc, <-chan error) {
 	e.t.Helper()
-	w := New(cfg, e.st, e.kr, NewHTTPClient(nil), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	return e.startWorkerWith(cfg, e.st)
+}
+
+func (e *env) startWorkerWith(cfg config.Worker, st Store) (*Worker, context.CancelFunc, <-chan error) {
+	e.t.Helper()
+	w := New(cfg, st, e.kr, NewHTTPClient(nil), slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	stopped := make(chan struct{})
