@@ -96,6 +96,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	hardStop, abort := context.WithCancel(context.Background())
 	defer abort()
 
+	// Counted from the signal, so that a slow database can't push the exit past
+	// the orchestrator's kill (SPEC §5.7).
+	graceOver := make(chan struct{})
+	context.AfterFunc(ctx, func() { time.AfterFunc(w.cfg.ShutdownGrace, func() { close(graceOver) }) })
+
 	w.log.Info("worker started", "batch_size", w.cfg.BatchSize, "max_in_flight", w.cfg.MaxInFlight)
 	w.heartbeat(ctx) // before the first claim, so the rate split is right from the start
 	w.startBackground(ctx)
@@ -106,12 +111,12 @@ func (w *Worker) Run(ctx context.Context) error {
 		w.round(ctx, hardStop)
 		select {
 		case <-ctx.Done():
-			return w.shutdown(ctx, abort)
+			return w.shutdown(ctx, abort, graceOver)
 		case <-time.After(max(minRoundGap, time.Since(start))):
 		}
 		select {
 		case <-ctx.Done():
-			return w.shutdown(ctx, abort)
+			return w.shutdown(ctx, abort, graceOver)
 		case <-ticker.C:
 		case <-w.wakeCh:
 		}
@@ -126,7 +131,7 @@ func (w *Worker) wake() {
 	}
 }
 
-func (w *Worker) shutdown(ctx context.Context, abort context.CancelFunc) error {
+func (w *Worker) shutdown(ctx context.Context, abort context.CancelFunc, graceOver <-chan struct{}) error {
 	w.log.Info("worker stopping", "in_flight", w.inFlight.Load())
 	w.bg.Wait() // no heartbeat may re-register the worker after this
 	w.deregister(ctx)
@@ -136,7 +141,7 @@ func (w *Worker) shutdown(ctx context.Context, abort context.CancelFunc) error {
 	case <-done:
 		w.log.Info("worker stopped")
 		return nil
-	case <-time.After(w.cfg.ShutdownGrace):
+	case <-graceOver:
 	}
 	w.log.Warn("shutdown grace expired, aborting in-flight requests", "in_flight", w.inFlight.Load())
 	abort()

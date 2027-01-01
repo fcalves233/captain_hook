@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -250,26 +251,161 @@ func TestReplayDuringRecord(t *testing.T) {
 	}
 }
 
-// Ingest's foreign-key check must not wait for a replay.
-func TestReplayLockDoesntBlockFanOut(t *testing.T) {
+// While a replay batch is still uncommitted, neither recording a failure of the
+// same endpoint nor ingest's foreign-key check waits for it. Recorders hold a
+// pool connection, so waiting would stall the worker for every tenant.
+func TestReplayBlocksNothing(t *testing.T) {
 	d := newDB(t)
 	tn := d.tenant()
 	ep := d.endpoint(tn, 8)
+	d.deadLetters(tn, ep, 3, time.Hour)
+	c := d.inFlight(tn, ep)
 	ev := uuid.Must(uuid.NewV7())
 	if _, err := InsertEvent(t.Context(), d.st.Pool, NewEvent{ID: ev, TenantID: tn, RequestHash: []byte{0}, EventType: "t", PayloadRaw: []byte("{}"), OccurredAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	err := d.st.InTx(t.Context(), func(tx pgx.Tx) error {
-		if err := lockForReplay(t.Context(), tx, tn, ep); err != nil {
+		if n, err := replayBatch(t.Context(), tx, tn, ep, nil, time.Now().Add(time.Hour)); err != nil || n != 3 {
+			t.Errorf("replayed %d, %v", n, err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if _, err := d.st.RecordFailure(ctx, c, FailureUpdate{NextStatus: "retrying", LastError: "HTTP 503", Breaker: testPolicy}, LogEntry{AttemptNumber: 1}); err != nil {
+			t.Errorf("record during a replay: %v", err)
+		}
+		if n, err := FanOut(ctx, d.st.Pool, ev, tn, "t"); err != nil || n != 1 {
+			t.Errorf("fan-out during a replay: %d, %v", n, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := d.ep(ep).Failures; n != 1 {
+		t.Fatalf("%d failures counted, want 1", n)
+	}
+}
+
+// Attempts that fail again while a replay runs aren't picked up a second time,
+// so a replay against a broken endpoint ends.
+func TestReplayCutoff(t *testing.T) {
+	d := newDB(t)
+	tn := d.tenant()
+	ep := d.endpoint(tn, 8)
+	d.deadLetters(tn, ep, 3, time.Hour)
+	var cutoff time.Time
+	if err := d.st.Pool.QueryRow(t.Context(), replayCutoffSQL).Scan(&cutoff); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{3, 0} {
+		var n int64
+		err := d.st.InTx(t.Context(), func(tx pgx.Tx) (err error) {
+			n, err = replayBatch(t.Context(), tx, tn, ep, nil, cutoff)
+			return err
+		})
+		if err != nil || n != want {
+			t.Fatalf("batch %d replayed %d (%v), want %d", i+1, n, err, want)
+		}
+		d.exec("UPDATE delivery_attempts SET status = 'dead_letter', updated_at = NOW() WHERE status = 'pending'")
+	}
+}
+
+// A repeated replay waits for an unfinished batch instead of skipping its rows,
+// so it restores them if that batch rolls back.
+func TestReplayAfterInterruptedReplay(t *testing.T) {
+	d := newDB(t)
+	tn := d.tenant()
+	ep := d.endpoint(tn, 8)
+	d.deadLetters(tn, ep, 3, time.Hour)
+
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	interrupted := errors.New("interrupted")
+	err := d.st.InTx(t.Context(), func(tx pgx.Tx) error {
+		if n, err := replayBatch(t.Context(), tx, tn, ep, nil, time.Now().Add(time.Hour)); err != nil || n != 3 {
+			return fmt.Errorf("replayed %d: %w", n, err)
+		}
+		go func() {
+			n, err := d.st.ReplayEndpoint(t.Context(), tn, ep, nil)
+			done <- result{n, err}
+		}()
+		select {
+		case r := <-done:
+			return fmt.Errorf("the second replay didn't wait: replayed %d, err %w", r.n, r.err)
+		case <-time.After(300 * time.Millisecond):
+			return interrupted
+		}
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	if r := <-done; r.err != nil || r.n != 3 {
+		t.Fatalf("replayed %d (%v), want 3", r.n, r.err)
+	}
+}
+
+// An enable waits for a sweep that is already running, so the replay after it
+// restores everything that sweep dead-lettered.
+func TestEnableDuringSweep(t *testing.T) {
+	d := newDB(t)
+	tn := d.tenant()
+	ep := d.endpoint(tn, 8)
+	d.attempts(tn, ep, 20, time.Minute)
+	d.exec("UPDATE endpoints SET is_active = false, auto_disabled_at = NOW() WHERE id = $1", ep)
+
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	err := d.st.InTx(t.Context(), func(tx pgx.Tx) error {
+		if tag, err := tx.Exec(t.Context(), sweepAutoDisabledSQL, SweepAutoDisabledBatch); err != nil || tag.RowsAffected() != 20 {
+			return fmt.Errorf("swept %d: %w", tag.RowsAffected(), err)
+		}
+		go func() {
+			if err := d.st.EnableEndpoint(t.Context(), tn, ep); err != nil {
+				done <- result{0, err}
+				return
+			}
+			n, err := d.st.ReplayEndpoint(t.Context(), tn, ep, nil)
+			done <- result{n, err}
+		}()
+		select {
+		case r := <-done:
+			return fmt.Errorf("enable didn't wait for the sweep: replayed %d, err %w", r.n, r.err)
+		case <-time.After(300 * time.Millisecond):
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := <-done; r.err != nil || r.n != 20 {
+		t.Fatalf("replayed %d (%v), want 20", r.n, r.err)
+	}
+}
+
+// The reverse order: a sweep neither waits for an enable in progress nor
+// touches its queue.
+func TestSweepDuringEnable(t *testing.T) {
+	d := newDB(t)
+	tn := d.tenant()
+	ep := d.endpoint(tn, 8)
+	d.attempts(tn, ep, 20, time.Minute)
+	d.exec("UPDATE endpoints SET is_active = false, auto_disabled_at = NOW() WHERE id = $1", ep)
+	err := d.st.InTx(t.Context(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), enableEndpointSQL, ep, tn); err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		n, err := FanOut(ctx, d.st.Pool, ev, tn, "t")
-		if err == nil && n != 1 {
-			t.Errorf("fan-out inserted %d", n)
+		if n, err := d.st.SweepAutoDisabled(ctx); err != nil || n != 0 {
+			t.Errorf("swept %d, %v", n, err)
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -53,6 +53,8 @@ services:
   worker:
     <<: *app
     entrypoint: ["/app/worker"]
+    # Docker's default of 10s would kill workers inside their 20s shutdown grace.
+    stop_grace_period: 30s
     deploy:
       replicas: 2
     depends_on:

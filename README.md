@@ -63,7 +63,7 @@ Compose publishes Postgres on host port **55432**, the API on **8080** and the r
 - **Lease sweeper.** A claimed attempt holds a 30s lease. If its worker crashes, any worker's sweep puts the attempt back in the queue, or dead-letters it when its retries are exhausted. Delivery is at-least-once: a request that was on the wire when the worker died is sent again with the same `webhook-id`.
 - **Circuit breaker.** After 10 consecutive failures an endpoint is left alone for 30s, then probed with a single request. Each failed probe doubles the pause, up to an hour, and a success closes the breaker. Waiting uses up no retries. A `429` slows the rate down but doesn't count as a failure.
 - **Auto-disable.** An endpoint that has failed continuously for 5 days is disabled and its queue is dead-lettered.
-- **Graceful shutdown.** On `SIGTERM` a worker finishes the requests on the wire and hands back what it hasn't sent, without counting an attempt.
+- **Graceful shutdown.** On `SIGTERM` a worker finishes the requests on the wire and hands back what it hasn't sent, without counting an attempt. It exits within 26s with the default settings, so give it at least 30s before a hard kill.
 - **Replay and enable.** Both are available in `hookctl` and the API, and a replay restarts the attempt with a full set of retries:
 
   | Route | Body (optional) | Key scope |
@@ -101,6 +101,8 @@ All are environment variables with the `CAPTAINHOOK_` prefix. These control reco
 | `AUTO_DISABLE_AFTER` | `120h` | How long an endpoint may fail before it is disabled |
 
 A worker refuses to start unless `2 × RECORD_TIMEOUT + MAX_QUEUE_WAIT + REQUEST_TIMEOUT < LEASE_TTL` (25s < 30s by default). Otherwise a lease could expire while its request is still running.
+
+Each process uses a pool of 4 Postgres connections, or one per CPU if that is more. To change it, add `pool_max_conns` to the connection string, for example `?pool_max_conns=16`. The worker's listener and the API's notifier use one more connection each.
 
 ## Tests
 

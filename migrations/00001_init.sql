@@ -92,7 +92,7 @@ CREATE INDEX idx_attempts_endpoint_due ON delivery_attempts (endpoint_id, next_a
 -- Sweeper.
 CREATE INDEX idx_attempts_stale_lease ON delivery_attempts (locked_until)
     WHERE status = 'in_flight';
--- Per-endpoint in-flight counting (claim budget), DLQ views, bulk replay.
+-- DLQ views, bulk replay.
 CREATE INDEX idx_attempts_endpoint_status ON delivery_attempts (endpoint_id, status);
 -- Tenant listings in API/dashboard.
 CREATE INDEX idx_attempts_tenant_created ON delivery_attempts (tenant_id, created_at DESC);

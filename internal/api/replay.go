@@ -113,11 +113,13 @@ func (s *Server) replayEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	s.extendWrite(w, r)
 	n, err := s.Store.ReplayEndpoint(r.Context(), p.TenantID, id, opts.Since)
+	if n > 0 || err == nil { // finished batches stay replayed, also on an error
+		s.notify()
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.notify()
 	httpx.JSON(w, http.StatusOK, struct {
 		Replayed int64 `json:"replayed"`
 	}{n})
@@ -145,14 +147,15 @@ func (s *Server) enableEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n int64
+	var err error
 	if opts.Replay {
-		var err error
-		if n, err = s.Store.ReplayEndpoint(r.Context(), p.TenantID, id, nil); err != nil {
-			s.writeError(w, r, err)
-			return
-		}
+		n, err = s.Store.ReplayEndpoint(r.Context(), p.TenantID, id, nil)
 	}
-	s.notify()
+	s.notify() // the endpoint is enabled, so there may be work even if the replay failed
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	httpx.JSON(w, http.StatusOK, struct {
 		ID       uuid.UUID `json:"id"`
 		IsActive bool      `json:"is_active"`

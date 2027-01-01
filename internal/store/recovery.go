@@ -52,15 +52,24 @@ func (s *Store) SweepExpired(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
+// sweepAutoDisabledSQL share-locks the endpoints, so an enable waits for the
+// sweep and the replay after it sees everything that was dead-lettered
+// (SPEC §5.8). It never waits itself, so it can't deadlock.
 const sweepAutoDisabledSQL = `
+WITH disabled AS (
+    SELECT e.id FROM endpoints e
+    WHERE e.auto_disabled_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM delivery_attempts q
+                  WHERE q.endpoint_id = e.id AND q.status IN ('pending', 'retrying'))
+    FOR SHARE OF e SKIP LOCKED
+)
 UPDATE delivery_attempts
 SET status = 'dead_letter', last_error = 'endpoint auto-disabled', updated_at = NOW()
 WHERE id = ANY (ARRAY(
     SELECT a.id
-    FROM endpoints e
+    FROM disabled e
     JOIN delivery_attempts a ON a.endpoint_id = e.id
-    WHERE e.auto_disabled_at IS NOT NULL
-      AND a.status IN ('pending', 'retrying')
+    WHERE a.status IN ('pending', 'retrying')
     LIMIT $1
     FOR UPDATE OF a SKIP LOCKED))`
 

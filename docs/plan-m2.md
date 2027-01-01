@@ -278,7 +278,7 @@ func (s *Store) ReplayEndpoint(ctx context.Context, tenantID, endpointID uuid.UU
 func (s *Store) EnableEndpoint(ctx context.Context, tenantID, endpointID uuid.UUID) error
 ```
 - Rules, locking and batching: SPEC §5.9. Unknown, another tenant's and soft-deleted all give `ErrNotFound`.
-- `ReplayAttempt`: read the attempt's `endpoint_id` without a lock, lock the endpoint, then run the conditional `UPDATE` from SPEC §5.9; 0 rows → `ErrNotDeadLetter`. Never lock the attempt with `FOR UPDATE`: that deadlocks with result recording (reproduced), and the recorder can be the victim.
+- `ReplayAttempt`: read the attempt's `endpoint_id`, check the endpoint, both without a lock, then run the conditional `UPDATE` from SPEC §5.9; 0 rows → `ErrNotDeadLetter`. Never lock the attempt with `FOR UPDATE`: the replay would wait for a result that is being recorded.
 - Checks run in this order: `ErrNotFound`, `ErrEndpointDisabled`, `ErrNotDeadLetter`.
 - `ReplayEndpoint`: read the cutoff with `SELECT NOW()` once, before the first batch. Check the endpoint again in every batch's transaction.
 
@@ -294,7 +294,7 @@ func (s *Store) EnableEndpoint(ctx context.Context, tenantID, endpointID uuid.UU
 - Store: a replay resets every field SPEC §5.9 lists and leaves `lease_seq` alone. `since` filters. Other tenants, other endpoints and non-dead-letter rows are untouched. 5,001 rows are all replayed. Each refusal. A paused endpoint is allowed. Enable clears every field and works on an endpoint that is already healthy.
 - Concurrent single and bulk replays of one endpoint (8 goroutines) finish without a deadlock error.
 - `ReplayAttempt` on an attempt whose record transaction is still open (fenced update done, breaker update not yet) returns `ErrNotDeadLetter` within 1s, and the recording then commits.
-- While a transaction holds the replay lock on the endpoint, `store.FanOut` for it completes within 1s.
+- While a replay batch is uncommitted, recording a failure of the same endpoint and `store.FanOut` for it both complete within 2s.
 - Auto-disable, then enable with replay → every attempt is `pending`, and a worker delivers them.
 - `hookctl`: output and exit codes for the three commands.
 
@@ -435,13 +435,13 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 | D9 | Lease invariant | Claim + load is its own phase: 25s < 30s with the defaults |
 | D10 | What touches the breaker | Not a 429, a decrypt failure, a request the worker aborted, or a result whose lease was lost |
 | D11 | Replay on an auto-disabled endpoint | `409 endpoint_disabled`; otherwise the sweeper would dead-letter it again |
-| D12 | Replay locks | `FOR NO KEY UPDATE` on the endpoint first, so ingest is never blocked and replays can't deadlock |
+| D12 | Replay locks | None on the endpoint row, so a replay never blocks delivery or ingest (revised after the independent review, see §9). Bulk replays of one endpoint take turns through an advisory lock |
 | D13 | `max_concurrency` changes | Swap the semaphore; holders release the one they acquired |
 | D14 | Notifier and listener | One dedicated connection each, outside the pool |
 | D15 | Chaos test | Kills a real worker process rather than simulating a crash in-process |
-| D16 | Accepted limits | A worker's 256 slots can fill up with many slow endpoints at once (measured in M4). A sweep racing an `/enable` can dead-letter a straggler, which can be replayed |
+| D16 | Accepted limits | A worker's 256 slots can fill up with many slow endpoints at once (measured in M4). If an endpoint is auto-disabled while a replay runs, the sweeper dead-letters the replayed attempts again |
 | D17 | `max_concurrency` | At most 64, a quarter of a default worker's slots, so one slow endpoint can't block the queue |
-| D18 | Single replay | Conditional `UPDATE`, never a row lock on the attempt, because that deadlocks with result recording |
+| D18 | Single replay | Conditional `UPDATE`, never a row lock on the attempt, which would make a replay wait for a result that is being recorded |
 | D19 | Scope for `/enable` with `replay` | Needs `attempts:replay` on top of `endpoints:manage` (chosen by the project owner before the build started); otherwise a key without replay rights could bulk-replay |
 
 ---
@@ -465,3 +465,11 @@ D1–D4 and D17 were chosen by the project owner. The others follow from the aud
 - Step 10: the worker is built with `-buildvcs=false` — git refuses a checkout owned by another user, which is what the `make test-docker` bind mount looks like.
 - After Step 11: added `make smoke` and a CI job for it, at the project owner's request — it covers what the Go tests can't: the image, the compose wiring, `cmd/api`'s own notifier wiring (the worker's poll tick is 10 minutes there) and a real `SIGTERM`. The full §6 acceptance stays manual.
 - After Step 11: the compose Postgres health check now goes over TCP — the smoke test's first run failed because the old check could pass on the temporary server that the image runs on the Unix socket while it initialises a new volume, so `migrate` started too early. With a 100 ms check interval the old check failed 6 of 6 fresh starts and the new one 0 of 6.
+- Independent review: replays no longer lock the endpoint row (D12 revised) — failure recorders wait for that row with a pool connection in hand, so with a 4-connection pool, replaying one broken endpoint raised another tenant's p50 from about 50 ms to 2.8 s. Only bulk replays still need to exclude each other, so that a repeated one can't skip an unfinished batch and report success; an advisory lock that nothing else takes does that.
+- Independent review: the auto-disabled sweep share-locks the endpoints it drains (SPEC §5.8, D16 revised) — a sweep racing `/enable` with `replay` could strand a full batch of 5,000 dead letters, not just a straggler.
+- Independent review: between tenants of equal rank, the claim prefers the one with the fewest attempts in flight (SPEC §5.2) — a saturated worker claims one slot at a time, and by age alone the tenant with the oldest backlog won all 200 of 200 freed slots. In-flight attempts are now counted once per claim instead of once per endpoint, which also removes a slow plan after idle-time statistics (75 ms to 14 ms in the reviewer's test).
+- Independent review: the shutdown grace counts from the signal, so a worker exits within 26 s even if the database hangs; before, it could take about 33 s. Compose now waits 30 s before it kills a worker, instead of Docker's default 10 s.
+- Independent review: workers are notified whenever work was queued, also when a replay fails midway.
+- Independent review: tests added for the replay cutoff, aborted requests at the end of the shutdown grace, repeated sweep batches and the listener's reconnect delay — removing any of these passed the whole suite before.
+- Independent review: the pool size stays pgx's default, and the README now says how to change it — with the lock gone, 4 connections are enough for isolation, and a larger default would only use up Postgres' connection limit.
+- Independent review: `hookctl migrate` parses the database URL like the services do — they share one URL in compose, and Postgres rejects `pool_max_conns`, so the README's advice would have kept the stack from starting.

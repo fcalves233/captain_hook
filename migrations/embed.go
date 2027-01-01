@@ -4,12 +4,12 @@ package migrations
 
 import (
 	"context"
-	"database/sql"
 	"embed"
 	"fmt"
 	"io"
 
-	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 )
 
@@ -19,10 +19,13 @@ import (
 var FS embed.FS
 
 func withProvider(ctx context.Context, dsn string, fn func(*goose.Provider) error) (err error) {
-	db, err := sql.Open("pgx", dsn)
+	// Parsed like the services do, so they can share one URL: pool settings such
+	// as pool_max_conns would otherwise reach Postgres, which rejects them.
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return fmt.Errorf("parse database URL: %w", err)
 	}
+	db := stdlib.OpenDB(*cfg.ConnConfig)
 	defer func() {
 		if cerr := db.Close(); cerr != nil && err == nil {
 			err = fmt.Errorf("close database: %w", cerr)

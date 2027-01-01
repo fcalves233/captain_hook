@@ -17,23 +17,23 @@ var ErrNotDeadLetter = errors.New("store: attempt is not a dead letter")
 // the sweeper would dead-letter the attempts again. Enable the endpoint instead.
 var ErrEndpointDisabled = errors.New("store: endpoint is auto-disabled")
 
-// lockEndpointSQL serialises replays of an endpoint. NO KEY UPDATE, because
-// plain FOR UPDATE would block ingest: fan-out's foreign-key check takes
-// FOR KEY SHARE on the endpoint (SPEC §5.9).
-const lockEndpointSQL = `
+// replayableSQL takes no lock on purpose. Recording a failure needs the endpoint
+// row and waits for it with a pool connection in hand, so a lock held for a
+// whole batch would stall the worker for every tenant (SPEC §5.9).
+const replayableSQL = `
 SELECT auto_disabled_at IS NOT NULL FROM endpoints
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
-FOR NO KEY UPDATE`
+WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL`
 
-// lockForReplay locks the endpoint and checks that it may be replayed.
-func lockForReplay(ctx context.Context, tx pgx.Tx, tenantID, endpointID uuid.UUID) error {
+// checkReplayable checks that the endpoint may be replayed. If it is
+// auto-disabled right after this, the sweeper dead-letters the attempts again.
+func checkReplayable(ctx context.Context, db DBTX, tenantID, endpointID uuid.UUID) error {
 	var autoDisabled bool
-	err := tx.QueryRow(ctx, lockEndpointSQL, endpointID, tenantID).Scan(&autoDisabled)
+	err := db.QueryRow(ctx, replayableSQL, endpointID, tenantID).Scan(&autoDisabled)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return ErrNotFound
 	case err != nil:
-		return fmt.Errorf("lock endpoint: %w", err)
+		return fmt.Errorf("get endpoint: %w", err)
 	case autoDisabled:
 		return ErrEndpointDisabled
 	}
@@ -52,30 +52,28 @@ WHERE id = $1 AND status = 'dead_letter'`
 // ReplayAttempt moves one dead letter back to pending. It returns ErrNotFound,
 // ErrEndpointDisabled or ErrNotDeadLetter, checked in that order.
 //
-// It must never lock the attempt with SELECT … FOR UPDATE: recording a result
-// locks the attempt and then the endpoint, so the two would deadlock.
+// It must never lock the attempt with SELECT … FOR UPDATE: that would wait for a
+// result that is being recorded.
 func (s *Store) ReplayAttempt(ctx context.Context, tenantID, attemptID uuid.UUID) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
-		var endpointID uuid.UUID
-		err := tx.QueryRow(ctx, attemptEndpointSQL, attemptID, tenantID).Scan(&endpointID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("get attempt: %w", err)
-		}
-		if err := lockForReplay(ctx, tx, tenantID, endpointID); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, replayAttemptSQL, attemptID)
-		if err != nil {
-			return fmt.Errorf("replay attempt: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotDeadLetter
-		}
-		return nil
-	})
+	var endpointID uuid.UUID
+	err := s.Pool.QueryRow(ctx, attemptEndpointSQL, attemptID, tenantID).Scan(&endpointID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get attempt: %w", err)
+	}
+	if err := checkReplayable(ctx, s.Pool, tenantID, endpointID); err != nil {
+		return err
+	}
+	tag, err := s.Pool.Exec(ctx, replayAttemptSQL, attemptID)
+	if err != nil {
+		return fmt.Errorf("replay attempt: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotDeadLetter
+	}
+	return nil
 }
 
 const replayCutoffSQL = `SELECT NOW()`
@@ -108,16 +106,9 @@ func (s *Store) ReplayEndpoint(ctx context.Context, tenantID, endpointID uuid.UU
 	}
 	for {
 		var batch int64
-		err := s.InTx(ctx, func(tx pgx.Tx) error {
-			if err := lockForReplay(ctx, tx, tenantID, endpointID); err != nil {
-				return err
-			}
-			tag, err := tx.Exec(ctx, replayEndpointSQL, tenantID, endpointID, since, cutoff, deadLetterBatch)
-			if err != nil {
-				return fmt.Errorf("replay endpoint: %w", err)
-			}
-			batch = tag.RowsAffected()
-			return nil
+		err := s.InTx(ctx, func(tx pgx.Tx) (err error) {
+			batch, err = replayBatch(ctx, tx, tenantID, endpointID, since, cutoff)
+			return err
 		})
 		if err != nil {
 			return n, err
@@ -127,6 +118,29 @@ func (s *Store) ReplayEndpoint(ctx context.Context, tenantID, endpointID uuid.UU
 			return n, nil
 		}
 	}
+}
+
+// bulkReplayLockSQL makes the bulk replays of an endpoint take turns; nothing
+// else takes this lock. Otherwise a repeated replay would skip the rows that an
+// unfinished batch holds and report that nothing is left, although that batch
+// may still roll back.
+const bulkReplayLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))`
+
+// replayBatch replays one batch; fewer than deadLetterBatch rows means that
+// nothing is left. The lock has its own statement, so that the update sees what
+// the previous holder committed.
+func replayBatch(ctx context.Context, tx pgx.Tx, tenantID, endpointID uuid.UUID, since *time.Time, cutoff time.Time) (int64, error) {
+	if _, err := tx.Exec(ctx, bulkReplayLockSQL, endpointID); err != nil {
+		return 0, fmt.Errorf("lock replay: %w", err)
+	}
+	if err := checkReplayable(ctx, tx, tenantID, endpointID); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, replayEndpointSQL, tenantID, endpointID, since, cutoff, deadLetterBatch)
+	if err != nil {
+		return 0, fmt.Errorf("replay endpoint: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 const enableEndpointSQL = `

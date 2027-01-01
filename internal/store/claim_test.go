@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,6 +148,35 @@ func TestClaimTenantRoundRobin(t *testing.T) {
 	}
 	if n := perEndpoint(got)[epB]; n != 5 {
 		t.Fatalf("tenant B got %d of its 5 rows", n)
+	}
+}
+
+// A saturated worker claims one freed slot at a time. The slot goes to the
+// tenant with fewer attempts in flight, however old the other one's backlog is.
+// In-flight attempts count even on endpoints with nothing left in the queue.
+func TestClaimFreedSlot(t *testing.T) {
+	d := newDB(t)
+	ta, tb := d.tenant(), d.tenant()
+	drained := d.endpoint(ta, 64)
+	for range 3 {
+		d.inFlight(ta, drained)
+	}
+	for range 20 {
+		d.attempts(ta, d.endpoint(ta, 8), 5, time.Hour)
+	}
+	d.attempts(tb, d.endpoint(tb, 8), 5, time.Second)
+
+	var got []uuid.UUID
+	for range 5 {
+		c := d.claim(1, nil)
+		if len(c) != 1 {
+			t.Fatalf("claimed %d, want 1", len(c))
+		}
+		got = append(got, c[0].TenantID)
+	}
+	// B catches up to A's 3, then the tie goes to the older backlog.
+	if want := []uuid.UUID{tb, tb, tb, ta, tb}; !slices.Equal(got, want) {
+		t.Fatalf("freed slots went to %v, want %v (A = %v)", got, want, ta)
 	}
 }
 

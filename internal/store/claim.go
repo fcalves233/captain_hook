@@ -26,9 +26,12 @@ type ClaimParams struct {
 }
 
 // claimSQL is SPEC §5.2's fair claim: endpoints first (round-robin by tenant),
-// rows second. The note under the query in the spec lists three details that
-// look redundant but matter for performance (the due-row count and ORDER BY in
-// "wanted", and the ANY(ARRAY(...)) in the UPDATE).
+// rows second. The note under the query in the spec lists four details that
+// matter for performance (the single count in "in_flight", the due-row count and
+// ORDER BY in "wanted", and the ANY(ARRAY(...)) in the UPDATE).
+//
+// "busy" gives a freed slot to the tenant with the fewest attempts in flight. By
+// age alone, the oldest backlog would win every one.
 //
 // $1 int batch, $2 worker id, $3 float64 lease seconds, $4 int breaker
 // threshold, $5 uuid[] and $6 int[] claim caps.
@@ -45,25 +48,34 @@ WITH RECURSIVE queued AS (
         WHERE status IN ('pending', 'retrying') AND endpoint_id > q.endpoint_id
         ORDER BY endpoint_id, next_attempt_at LIMIT 1) n
 ),
+in_flight AS MATERIALIZED (
+    SELECT tenant_id, endpoint_id, count(*) AS n FROM delivery_attempts
+    WHERE status = 'in_flight' GROUP BY tenant_id, endpoint_id
+),
 ready AS (
     SELECT e.id AS endpoint_id, e.tenant_id, q.next_attempt_at AS oldest_due,
            LEAST(CASE WHEN e.consecutive_failures >= $4::int THEN 1 ELSE e.max_concurrency END
-                 - (SELECT count(*) FROM delivery_attempts f
-                    WHERE f.endpoint_id = e.id AND f.status = 'in_flight'), c.cap) AS free
+                 - COALESCE(f.n, 0), c.cap) AS free
     FROM queued q
     JOIN endpoints e ON e.id = q.endpoint_id
+    LEFT JOIN in_flight f ON f.endpoint_id = e.id
     LEFT JOIN unnest($5::uuid[], $6::int[]) AS c(endpoint_id, cap) ON c.endpoint_id = e.id
     WHERE q.next_attempt_at <= NOW() AND e.is_active
       AND (e.disabled_until IS NULL OR e.disabled_until <= NOW())
 ),
+busy AS (
+    SELECT tenant_id, SUM(n) AS n FROM in_flight GROUP BY tenant_id
+),
 ranked AS (
-    SELECT r.*, ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY oldest_due, endpoint_id) AS tenant_rank
-    FROM ready r WHERE free > 0
-    ORDER BY tenant_rank, oldest_due, endpoint_id
+    SELECT r.*, COALESCE(b.n, 0) AS tenant_busy,
+           ROW_NUMBER() OVER (PARTITION BY r.tenant_id ORDER BY r.oldest_due, r.endpoint_id) AS tenant_rank
+    FROM ready r LEFT JOIN busy b ON b.tenant_id = r.tenant_id
+    WHERE r.free > 0
+    ORDER BY tenant_rank, tenant_busy, oldest_due, endpoint_id
     LIMIT $1::int
 ),
 wanted AS (
-    SELECT r.endpoint_id, r.tenant_rank, r.oldest_due, d.n
+    SELECT r.endpoint_id, r.tenant_rank, r.tenant_busy, r.oldest_due, d.n
     FROM ranked r
     CROSS JOIN LATERAL (
         SELECT count(*) AS n FROM (
@@ -75,7 +87,7 @@ wanted AS (
 alloc AS (
     SELECT endpoint_id, LEAST(n, $1::int - (SUM(n) OVER w - n)) AS take
     FROM wanted
-    WINDOW w AS (ORDER BY tenant_rank, oldest_due, endpoint_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    WINDOW w AS (ORDER BY tenant_rank, tenant_busy, oldest_due, endpoint_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 ),
 due AS (
     SELECT c.id FROM alloc a

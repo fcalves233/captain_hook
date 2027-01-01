@@ -161,3 +161,22 @@ func TestEnableRoute(t *testing.T) {
 	}
 	f.wantOK(path, f.key, "", enabled("0")) // healthy already
 }
+
+// The endpoint stays enabled when the replay after it fails, so the workers are
+// woken anyway.
+func TestEnableNotifiesWhenReplayFails(t *testing.T) {
+	f := setup(t)
+	f.deadLetter(time.Hour)
+	f.autoDisable()
+	f.exec(`CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$`)
+	defer f.exec("DROP FUNCTION test_refuse CASCADE")
+	f.exec("CREATE TRIGGER test_refuse BEFORE UPDATE ON delivery_attempts EXECUTE FUNCTION test_refuse()")
+
+	r := f.do("POST", "/v1/endpoints/"+f.ep.String()+"/enable", f.key, []byte(`{"replay":true}`))
+	if r.status != http.StatusInternalServerError || f.notified.Load() != 1 {
+		t.Fatalf("status %d, notified %d times", r.status, f.notified.Load())
+	}
+	if n := f.int("SELECT count(*) FROM endpoints WHERE id = $1 AND is_active", f.ep); n != 1 {
+		t.Fatal("endpoint not enabled")
+	}
+}

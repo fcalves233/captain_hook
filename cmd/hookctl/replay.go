@@ -78,10 +78,12 @@ func (c *cli) endpointReplay(ctx context.Context, args []string, stderr io.Write
 		return err
 	}
 	n, err := c.st.ReplayEndpoint(ctx, tid, eid, since)
+	if n > 0 || err == nil { // finished batches stay replayed, also on an error
+		c.notify(ctx)
+	}
 	if err != nil {
 		return fmt.Errorf("replayed %d before failing: %w", n, err)
 	}
-	c.notify(ctx)
 	c.log.Info("endpoint replayed", "tenant_id", tid, "endpoint_id", eid, "replayed", n)
 	return c.out("replayed", strconv.FormatInt(n, 10))
 }
@@ -106,11 +108,12 @@ func (c *cli) endpointEnable(ctx context.Context, args []string, stderr io.Write
 	}
 	var n int64
 	if *replay {
-		if n, err = c.st.ReplayEndpoint(ctx, tid, eid, nil); err != nil {
-			return fmt.Errorf("endpoint enabled, replayed %d before failing: %w", n, err)
-		}
+		n, err = c.st.ReplayEndpoint(ctx, tid, eid, nil)
 	}
-	c.notify(ctx)
+	c.notify(ctx) // the endpoint is enabled, so there may be work even if the replay failed
+	if err != nil {
+		return fmt.Errorf("endpoint enabled, replayed %d before failing: %w", n, err)
+	}
 	c.log.Info("endpoint enabled", "tenant_id", tid, "endpoint_id", eid, "replayed", n)
 	return c.out("endpoint_id", eid.String(), "replayed", strconv.FormatInt(n, 10))
 }
