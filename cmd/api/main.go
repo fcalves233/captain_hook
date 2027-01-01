@@ -58,6 +58,7 @@ func run(ctx context.Context, cfg config.API, log *slog.Logger) error {
 		Auth:   &auth.Authenticator{Store: st, Log: log},
 		Ingest: &ingest.Service{Store: st, Notify: nt.Signal},
 		Log:    log,
+		Notify: nt.Signal,
 	}
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

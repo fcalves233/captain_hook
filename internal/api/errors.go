@@ -21,6 +21,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "payload_too_large", "payload too large")
 	case errors.Is(err, ingest.ErrIdempotencyKeyReused):
 		httpx.Error(w, http.StatusConflict, "idempotency_key_reused", err.Error())
+	case errors.Is(err, store.ErrNotDeadLetter):
+		httpx.Error(w, http.StatusConflict, "not_dead_letter", "the attempt is not a dead letter")
+	case errors.Is(err, store.ErrEndpointDisabled):
+		httpx.Error(w, http.StatusConflict, "endpoint_disabled", "the endpoint is auto-disabled; enable it with replay instead")
 	case errors.Is(err, store.ErrNotFound):
 		httpx.Error(w, http.StatusNotFound, "not_found", "not found")
 	default:
